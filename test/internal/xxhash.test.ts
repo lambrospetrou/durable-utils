@@ -15,10 +15,26 @@ describe("hash32", () => {
             ["campaign:42", 3850138463],
             ["λάμπρος", 777724318],
             ["😀🚀", 3566604557],
+            // Exactly one 16-byte stripe, several stripes with a tail, and multi-byte characters across stripes.
+            ["0123456789abcdef", 1927871225],
+            ["the-quick-brown-fox-jumps-over-the-lazy-dog", 2587341546],
+            ["é".repeat(100), 3205291771],
         ];
         expect(GOLDEN_RATIO).toBe(0x9e3779b1);
         for (const [key, expected] of pinned) {
             expect(hash32(key), key).toBe(expected);
         }
+    });
+
+    it("supports a custom seed", () => {
+        expect(hash32("0123456789abcdef", 0)).toBe(3267648361);
+        expect(hash32("the-quick-brown-fox-jumps-over-the-lazy-dog", 0)).toBe(1265662042);
+        expect(hash32("é".repeat(100), 0)).toBe(4136643595);
+    });
+
+    it("hashes keys longer than the internal buffer", () => {
+        expect(hash32("x".repeat(10_000))).toBe(625459832);
+        // A shorter key after the buffer grew must not read stale bytes.
+        expect(hash32("test")).toBe(2848015416);
     });
 });

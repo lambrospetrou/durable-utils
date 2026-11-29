@@ -37,10 +37,11 @@
         "prebuild": "npx shx rm -rf ./dist",
         "build": "node --experimental-modules ./tools/build.mjs",
         "test": "vitest --run",
-        "release": "npm test && npm run build && npm run gen:types",
+        "release": "npm test && npm run build && npm run gen:types && npm run test:dist",
         "prenpm:publish": "npm run release",
         "npm:publish": "npx shx rm -rf npm_dist && npx shx mkdir -p npm_dist && npx shx cp -r package.json README.md dist/* dist/experimental npm_dist/ && cd npm_dist && npm publish --access public",
-        "npm:publish:dryrun": "npm run npm:publish -- --dry-run"
+        "npm:publish:dryrun": "npm run npm:publish -- --dry-run",
+        "test:dist": "node ./tools/test-dist.mjs"
     },
     "keywords": [
         "cloudflare",
@@ -64,7 +65,9 @@
         "shx": "^0.3.4",
         "typescript": "^7.0.2",
         "vitest": "^4.1.11",
-        "wrangler": "^4.125.0",
+        "wrangler": "^4.125.0"
+    },
+    "dependencies": {
         "xxhash-wasm": "^1.1.0"
     }
 }

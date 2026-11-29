@@ -1,5 +1,10 @@
 // Shared xxHash32 of `StaticShardedDO` and `ShardedReducerDO`.
 // This module is internal: the utilities import it and the build bundles it, but no public entry point exports it.
+//
+// WARNING: `xxhash-wasm` must stay a runtime dependency that the build does not bundle (see `tools/build.mjs`).
+//          The bundler of the application then selects its `workerd` export, which imports a precompiled `.wasm`
+//          module. Its generic build compiles WebAssembly from bytes, which Workers reject at runtime
+//          ("Wasm code generation disallowed by embedder"). `npm run test:dist` verifies the built package.
 
 import xxhash from "xxhash-wasm";
 

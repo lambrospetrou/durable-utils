@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultPlatform, jitterBackoff, Platform, tryN, tryWhile } from "../src/retries";
+import { isErrorRetryable } from "../src/do-utils";
 
 describe("retries", async () => {
     it("jitterBackoff", async () => {
@@ -179,6 +180,34 @@ describe("retries", async () => {
                 ),
             ).rejects.toThrow("retry");
             expect(attempts3).toEqual(5);
+
+            // A falsy non-boolean result of `isRetryable` stops the retries.
+            let attempts4 = 0;
+            await expect(
+                tryN(
+                    5,
+                    async () => {
+                        attempts4++;
+                        throw new Error("no-retry");
+                    },
+                    { baseDelayMs: 1, maxDelayMs: 10, isRetryable: () => undefined as unknown as boolean },
+                ),
+            ).rejects.toThrow("no-retry");
+            expect(attempts4).toEqual(1);
+
+            // `isErrorRetryable` does not retry plain errors.
+            let attempts5 = 0;
+            await expect(
+                tryN(
+                    5,
+                    async () => {
+                        attempts5++;
+                        throw new Error("plain");
+                    },
+                    { baseDelayMs: 1, maxDelayMs: 10, isRetryable: isErrorRetryable },
+                ),
+            ).rejects.toThrow("plain");
+            expect(attempts5).toEqual(1);
         });
 
         it("tryN - DEPRECATED", async () => {

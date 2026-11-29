@@ -156,7 +156,8 @@ export async function tryN<T>(
     return await tryWhile(
         fn,
         (err: unknown, nextAttempt: number) => {
-            return nextAttempt <= n && (options.isRetryable?.(err, nextAttempt) ?? true);
+            // A falsy result means "do not retry", also for a function that returns `undefined` instead of `false`.
+            return nextAttempt <= n && (options.isRetryable ? !!options.isRetryable(err, nextAttempt) : true);
         },
         options,
     );

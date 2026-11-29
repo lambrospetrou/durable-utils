@@ -31,9 +31,13 @@
  * 5. `ShardedReducerDO.get()` reads the state from the root DO of the key.
  *
  * A direct send from every ingest DO to the root would give each root up to `N` RPC calls per flush interval
- * (`N = 100` and `100ms` is `1000` RPS). Instead, deltas travel through a static tree in which every DO receives from
- * at most `fanIn` senders, see `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`. A delta
- * reaches its root in about `log_fanIn(N)` hops, therefore reads lag behind writes by about `hops * flushIntervalMs`.
+ * (`N = 100` and `100ms` is `1000` RPS). Instead, the deltas of each root travel through a static tree in which a
+ * root receives from at most `fanIn` senders, and an ingest DO from at most `fanIn` senders per tree, see
+ * `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`. A delta reaches its root in about
+ * `log_fanIn(N)` hops, therefore reads lag behind writes by about `hops * flushIntervalMs`.
+ *
+ * If a hop fails, the sender keeps the deltas and retries them on later alarms with exponential backoff (up to 10
+ * seconds between attempts), so that the failing DO does not receive a call from every sender on every interval.
  *
  * ## Guarantees and requirements
  *
@@ -164,7 +168,7 @@ export interface ShardedReducerDOPeerBaseOptions {
 
     /**
      * Maximum attempts for one `reduceMerge` RPC call with retryable errors. A batch that still fails goes back to
-     * the pending deltas and the next alarm sends it again.
+     * the pending deltas, and a later alarm sends it again with exponential backoff (up to 10 seconds).
      * Defaults to `3`.
      */
     maxFlushAttempts?: number;
@@ -229,7 +233,9 @@ export interface ShardedReducerDOOptions {
     numRootShards?: number;
 
     /**
-     * Maximum number of Durable Objects that send to the same Durable Object in one flush interval (`fanIn >= 2`).
+     * Maximum number of Durable Objects that send to the same Durable Object in one flush interval (`fanIn >= 2`),
+     * per root. A root receives from at most `fanIn` senders, and an ingest Durable Object from at most `fanIn`
+     * senders for each root whose tree uses it as an intermediate hop.
      * Defaults to `10`.
      */
     fanIn?: number;
@@ -302,6 +308,9 @@ export interface ShardedReducerDOReadOptions {
     shouldRetry?: (error: unknown, attempt: number, shard: ShardId) => boolean;
 }
 
+// Upper bound of the wait between two flushes of an ingest Durable Object while its deltas fail to reach the next hop.
+const MAX_FLUSH_BACKOFF_MS = 10_000;
+
 function shardStubName(shardGroupName: string, role: ShardedReducerDORole, shardId: ShardId): string {
     return `${shardGroupName}-${role}-${shardId}`;
 }
@@ -360,6 +369,8 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #loaded = false;
     #topology?: ShardedReducerDOTopology;
     #flushScheduled = false;
+    // Consecutive alarms that could not deliver all their deltas, for the backoff of the next flush.
+    #flushFailures = 0;
 
     // Deltas not yet drained into a flush. They are kept apart by durability, so that "memory" writes never
     // touch storage. Both parts of a key are combined when the key is flushed.
@@ -509,7 +520,8 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             return;
         }
 
-        // Deltas left in flight by an alarm that threw go back to pending. Storage already holds them.
+        // Deltas left in flight by an earlier alarm (its storage cleanup failed, or it threw) go back to pending.
+        // Storage already holds them.
         for (const [key, delta] of this.#durableInflight) {
             this.#durablePending.set(key, this.#combine(key, delta, this.#durablePending.get(key))!);
         }
@@ -558,31 +570,54 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
         }
 
-        // Every batch is attempted, and all the calls complete before `alarm()` returns or throws. A call that is
-        // still in flight after `alarm()` ends would race with the next alarm and send its deltas twice.
+        // Every batch is attempted, and all the calls complete before `alarm()` returns. A call that is still in
+        // flight after `alarm()` ends would race with the next alarm and send its deltas twice.
         let nextBatch = 0;
         let failed = false;
-        let firstError: unknown;
         const sendNext = async (): Promise<void> => {
             while (nextBatch < batches.length) {
                 const batch = batches[nextBatch++];
                 try {
-                    await this.#sendBatch(topology, batch);
-                } catch (err) {
-                    if (!failed) {
+                    if (!(await this.#sendBatch(topology, batch))) {
                         failed = true;
-                        firstError = err;
                     }
+                } catch (err) {
+                    // The next hop has the deltas, but the storage cleanup failed. The deltas stay in
+                    // `#durableInflight` and storage, and the next alarm sends them again (at-least-once delivery).
+                    failed = true;
+                    console.error({
+                        message:
+                            "ShardedReducerDOPeer: storage cleanup failed after delivery, resending on the next alarm",
+                        target: shardStubName(topology.shardGroupName, batch.hop.role, batch.hop.shardId),
+                        error: String(err),
+                    });
                 }
             }
         };
         await Promise.all(Array.from({ length: Math.min(this.#flushConcurrency, batches.length) }, sendNext));
-        if (failed) {
-            // The platform retries the alarm, and the next alarm sends the deltas left in `#durableInflight`.
-            throw firstError;
-        }
 
-        // Failed batches and writes that arrived during the flush are pending again.
+        if (failed) {
+            // Retry with exponential backoff, so that a failing next hop does not receive a call from every sender on
+            // every flush interval. The alarm is set here, and not by throwing, because the platform stops retrying
+            // a failing alarm after a few attempts, which would leave the deltas behind until the next write.
+            this.#flushFailures++;
+            const maxDelayMs = Math.max(topology.flushIntervalMs, MAX_FLUSH_BACKOFF_MS);
+            const capMs = Math.min(topology.flushIntervalMs * 2 ** Math.min(this.#flushFailures, 30), maxDelayMs);
+            // Half fixed and half random ("equal jitter"), so that the delay never drops below half the cap.
+            const delayMs = Math.ceil(capMs / 2) + Math.floor(Math.random() * Math.ceil(capMs / 2));
+            // Set before the `await`, so that writes in the meantime do not move the alarm earlier.
+            this.#flushScheduled = true;
+            try {
+                await this.#ctx.storage.setAlarm(Date.now() + delayMs);
+            } catch (err) {
+                this.#flushScheduled = false;
+                throw err;
+            }
+            return;
+        }
+        this.#flushFailures = 0;
+
+        // Writes that arrived during the flush are pending again.
         if (this.#durablePending.size > 0 || this.#memoryPending.size > 0) {
             await this.#scheduleFlush();
         }
@@ -591,9 +626,10 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     //////////////////////////////////////////////////////
     // INTERNAL IMPLEMENTATION
 
+    // Returns `false` if the batch was not delivered, after it moved the deltas back to pending.
     // Throws only if the next hop acknowledged the batch and the storage cleanup after it failed. The deltas then
     // stay in `#durableInflight` and storage, and the next alarm sends them again (at-least-once delivery).
-    async #sendBatch(topology: ShardedReducerDOTopology, { hop, items }: FlushBatch<Delta>): Promise<void> {
+    async #sendBatch(topology: ShardedReducerDOTopology, { hop, items }: FlushBatch<Delta>): Promise<boolean> {
         try {
             const target = stubByName(
                 this.#doNamespace,
@@ -630,13 +666,13 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                     this.#memoryPending.set(key, this.#combine(key, memory, this.#memoryPending.get(key))!);
                 }
             }
-            return;
+            return false;
         }
 
         // The next hop has the deltas. Storage now only needs the durable deltas that arrived during the flush.
         const durableKeys = items.filter((item) => item.durable !== undefined).map((item) => item.key);
         if (durableKeys.length === 0) {
-            return;
+            return true;
         }
         this.#ctx.storage.transactionSync(() => {
             for (const key of durableKeys) {
@@ -649,6 +685,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
         });
         durableKeys.forEach((key) => this.#durableInflight.delete(key));
+        return true;
     }
 
     // Loads the stored state once per Durable Object instance, and validates or records the incoming topology.

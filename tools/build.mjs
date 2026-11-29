@@ -23,6 +23,8 @@ await build({
     splitting: true,
     chunkNames: "chunks/[name]-[hash]",
     outdir: "dist/",
+    // Runtime dependencies stay imports, so that the bundler of the application selects their conditional exports.
+    // `xxhash-wasm` must not be bundled here: only its `workerd` export works in Workers (see `src/internal/xxhash.ts`).
     external: ["cloudflare:workers", ...Object.keys(dependencies ?? {}), ...Object.keys(peerDependencies ?? {})],
 });
 

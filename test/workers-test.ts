@@ -65,6 +65,8 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
     #failNextMerges = 0;
     #failRetryable = false;
     #failNextIngests = 0;
+    #mergeDelayMs = 0;
+    #mergeCalls = 0;
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
@@ -90,10 +92,16 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
         failNextMerges?: number;
         failRetryable?: boolean;
         failNextIngests?: number;
+        mergeDelayMs?: number;
     }): Promise<void> {
+        this.#mergeDelayMs = opts.mergeDelayMs ?? 0;
         this.#failNextMerges = opts.failNextMerges ?? 0;
         this.#failRetryable = opts.failRetryable ?? false;
         this.#failNextIngests = opts.failNextIngests ?? 0;
+    }
+
+    async mergeCallCount(): Promise<number> {
+        return this.#mergeCalls;
     }
 
     async deleteReducedKey(reductionKey: string): Promise<boolean> {
@@ -117,6 +125,10 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
     }
 
     async reduceMerge(msg: ShardedReducerDOMergeMessage<number>): Promise<void> {
+        this.#mergeCalls++;
+        if (this.#mergeDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, this.#mergeDelayMs));
+        }
         if (this.#failNextMerges > 0) {
             this.#failNextMerges--;
             const err = new Error("simulated-merge-error") as Error & { retryable?: boolean };

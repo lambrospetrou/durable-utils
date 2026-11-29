@@ -500,6 +500,60 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             ).toBe(12);
         });
 
+        it("backs off while the next hop keeps failing, and delivers once it recovers", async () => {
+            const group = "flush-backoff";
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: group,
+                numIngestShards: 1,
+                numRootShards: 1,
+                flushIntervalMs: 20,
+            });
+            const rootStub = stubByName(env.CounterReducerDO, `${group}-root-0`);
+
+            await rootStub.configureFailures({ failNextMerges: 1_000, failRetryable: false });
+            await reducer.send({ hashKey: "a", reductionKey: "total", payload: 7 });
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+            // Without backoff, a flush every 20ms makes about 50 calls in one second.
+            const calls = await rootStub.mergeCallCount();
+            expect(calls).toBeGreaterThanOrEqual(2);
+            expect(calls).toBeLessThanOrEqual(10);
+            expect(await reducer.get("total")).toBeUndefined();
+
+            await rootStub.configureFailures({});
+            expect(
+                await waitForValue(
+                    () => reducer.get("total"),
+                    (v) => v === 7,
+                    15_000,
+                ),
+            ).toBe(7);
+        });
+
+        it("flushes writes that arrive while a flush is in flight", async () => {
+            const group = "inflight-writes";
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: group,
+                numIngestShards: 1,
+                numRootShards: 1,
+                flushIntervalMs: 20,
+            });
+            const rootStub = stubByName(env.CounterReducerDO, `${group}-root-0`);
+            await rootStub.configureFailures({ mergeDelayMs: 300 });
+
+            await reducer.send({ hashKey: "a", reductionKey: "k", payload: 1 });
+            // The alarm fired and its call to the root is in flight.
+            await new Promise((resolve) => setTimeout(resolve, 120));
+            await reducer.send({ hashKey: "a", reductionKey: "k", payload: 2 });
+
+            expect(
+                await waitForValue(
+                    () => reducer.get("k"),
+                    (v) => v === 3,
+                ),
+            ).toBe(3);
+        });
+
         it("rejects conflicting topology configuration on an already initialized shard", async () => {
             const group = "mismatch-group";
             const r1 = new ShardedReducerDO(env.CounterReducerDO, {

@@ -20,6 +20,7 @@ npm install durable-utils
 ```
 
 The package is ESM-only (`import`), and it does not support `require()`.
+It depends on [`xxhash-wasm`](https://github.com/jungomi/xxhash-wasm), which your bundler (Wrangler or the Cloudflare Vite plugin) resolves to its Workers build that imports a precompiled `.wasm` module.
 
 ## SQLite Schema migrations
 
@@ -218,7 +219,7 @@ describe("shardGroupName", async () => {
 A shard group uses `R + N` Durable Objects:
 
 -   `N` (`numIngestShards`) ingest Durable Objects receive the writes, spread by hashing `hashKey`.
--   Each ingest Durable Object folds the writes into one delta per `reductionKey` for `flushIntervalMs`, then forwards its deltas towards the root of each key on a Durable Object alarm. Deltas travel through a static tree in which no Durable Object receives from more than `fanIn` senders per flush interval, and intermediate hops merge them further.
+-   Each ingest Durable Object folds the writes into one delta per `reductionKey` for `flushIntervalMs`, then forwards its deltas towards the root of each key on a Durable Object alarm. Each root has a static tree over the ingest Durable Objects, in which no Durable Object receives from more than `fanIn` senders per flush interval, and intermediate hops merge the deltas further.
 -   `R` (`numRootShards`) root Durable Objects store the reduced value of each `reductionKey` (`hash(reductionKey) % R`). They never receive raw writes, and a read is a single call to one of them.
 
 Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `log_fanIn(N)` (2 hops for `N = 100`, `fanIn = 10`).
@@ -227,6 +228,7 @@ Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `lo
 >
 > -   The reducer operators must be associative and commutative.
 > -   Delivery between Durable Objects is at-least-once. A failure after the receiver applied a batch makes the sender send it again, which applies it twice. Use idempotent operators (max, min, set union) if duplicates are not acceptable.
+> -   A sender keeps the deltas that a hop failed to receive and retries them with exponential backoff (up to 10 seconds between attempts).
 > -   `durability: "storage"` (default) persists each write until the next hop acknowledges it. `durability: "memory"` keeps writes only in memory until they reach their root.
 > -   `ShardedReducerDOPeer` uses the Durable Object alarm and the synchronous `ctx.storage.kv` API (SQLite storage backend).
 > -   Never change `numIngestShards`, `numRootShards`, or `fanIn` of a shard group that is in use.
