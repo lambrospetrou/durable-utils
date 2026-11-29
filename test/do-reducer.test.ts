@@ -1,7 +1,10 @@
 import { env } from "cloudflare:workers";
-import { assert, describe, expect, it } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { ShardedReducerDO, ShardedReducerDOPeer } from "../src/do-reducer";
-import { computeShardedReducerNextHop } from "../src/internal/sharded-reducer-routing";
+import {
+    computeShardedReducerMaxRootShards,
+    computeShardedReducerNextHop,
+} from "../src/internal/sharded-reducer-routing";
 import { stubByName } from "../src/do-utils";
 
 async function waitForValue<T>(
@@ -87,6 +90,22 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             ).toThrowError("Invalid storagePrefix, must not be empty");
         });
 
+        it("warns once when numRootShards makes ingest DOs exceed fanIn senders", () => {
+            const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+            try {
+                const options = { shardGroupName: "fan-in-warning", numIngestShards: 100, fanIn: 10 };
+                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 11 });
+                expect(warn).not.toHaveBeenCalled();
+
+                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 12 });
+                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 12 });
+                expect(warn).toHaveBeenCalledTimes(1);
+                expect(warn.mock.calls[0][0]).toMatch(/numRootShards=12 is more than 11/);
+            } finally {
+                warn.mockRestore();
+            }
+        });
+
         it("exposes configured shard dimensions", () => {
             const reducer = new ShardedReducerDO(env.CounterReducerDO, {
                 numIngestShards: 32,
@@ -152,6 +171,37 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
                     expect(senders.get(`root-${r}`)!.size).toBe(Math.min(N, X));
                 }
             }
+        });
+
+        it("keeps every DO at fanIn senders while numRootShards is at most computeShardedReducerMaxRootShards", () => {
+            // Distinct senders of the busiest DO in one flush, when every ingest DO has keys of every root.
+            const maxSenders = (N: number, R: number, X: number): number => {
+                const senders = new Map<string, Set<number>>();
+                for (let s = 0; s < N; s++) {
+                    for (let r = 0; r < R; r++) {
+                        const next = computeShardedReducerNextHop(s, r, N, R, X);
+                        const receiver = `${next.role}-${next.shardId}`;
+                        if (!senders.has(receiver)) senders.set(receiver, new Set());
+                        senders.get(receiver)!.add(s);
+                    }
+                }
+                return Math.max(...[...senders.values()].map((set) => set.size));
+            };
+
+            for (const X of [2, 3, 4, 10]) {
+                for (let N = 1; N <= 60; N++) {
+                    const maxR = computeShardedReducerMaxRootShards(N, X);
+                    for (let R = 1; R <= Math.min(maxR, 2 * N); R++) {
+                        expect(maxSenders(N, R, X), `N=${N} R=${R} X=${X}`).toBeLessThanOrEqual(X);
+                    }
+                }
+            }
+
+            // The limit is tight for the common configurations.
+            expect(computeShardedReducerMaxRootShards(100, 10)).toBe(11);
+            expect(maxSenders(100, 11, 10)).toBe(10);
+            expect(maxSenders(100, 12, 10)).toBe(20);
+            expect(computeShardedReducerMaxRootShards(10, 10)).toBe(Infinity);
         });
 
         it("uses different ingest shards as gateways for different roots", () => {

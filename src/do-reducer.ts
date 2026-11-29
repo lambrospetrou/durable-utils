@@ -35,8 +35,13 @@
  * A direct send from every ingest DO to the root would give each root up to `N` RPC calls per flush interval
  * (`N = 100` and `100ms` is `1000` RPS). Instead, the deltas of each root travel through a static tree in which a
  * root receives from at most `fanIn` senders, and an ingest DO from at most `fanIn` senders per tree, see
- * `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`. A delta reaches its root in about
- * `log_fanIn(N)` hops, therefore reads lag behind writes by about `hops * flushIntervalMs`.
+ * `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`. The trees of different roots do not
+ * overlap while `R <= floor(N / floor((N - 1) / fanIn))` (11 roots for `N = 100`, `fanIn = 10`), so then every DO
+ * receives from at most `fanIn` senders. A delta reaches its root in about `log_fanIn(N)` hops, therefore reads lag
+ * behind writes by about `hops * flushIntervalMs`.
+ *
+ * The tree adds no calls over a direct send: each busy ingest DO makes one call per next hop and runs one alarm per
+ * flush interval either way. Durable Objects bill both as requests, so `flushIntervalMs` trades request cost for lag.
  *
  * If a hop fails, the sender keeps the deltas and retries them on later alarms with exponential backoff (up to 10
  * seconds between attempts), so that the failing DO does not receive a call from every sender on every interval.
@@ -59,7 +64,11 @@ import { ShardId, TryResult } from "./do-sharding";
 import { isErrorRetryable, stubByName } from "./do-utils";
 import { tryN, tryWhile } from "./retries";
 import { hash32 } from "./internal/xxhash";
-import { computeShardedReducerNextHop, ShardedReducerDONextHop } from "./internal/sharded-reducer-routing";
+import {
+    computeShardedReducerMaxRootShards,
+    computeShardedReducerNextHop,
+    ShardedReducerDONextHop,
+} from "./internal/sharded-reducer-routing";
 
 /**
  * The role of a Durable Object in a `ShardedReducerDO` group.
@@ -259,9 +268,12 @@ export interface ShardedReducerDOOptions {
     numRootShards?: number;
 
     /**
-     * Maximum number of Durable Objects that send to the same Durable Object in one flush interval (`fanIn >= 2`),
-     * per root. A root receives from at most `fanIn` senders, and an ingest Durable Object from at most `fanIn`
-     * senders for each root whose tree uses it as an intermediate hop.
+     * Maximum number of Durable Objects that send to the same Durable Object in one flush interval (`fanIn >= 2`).
+     *
+     * A root always receives from at most `fanIn` senders. An ingest Durable Object does too while
+     * `numRootShards <= floor(N / floor((N - 1) / fanIn))` with `N = numIngestShards` (for example at most 11 roots
+     * for `N = 100` and `fanIn = 10`). With more roots, the trees of different roots overlap, and an ingest Durable
+     * Object can receive from up to `fanIn` senders for each of them. The constructor logs a warning in that case.
      * Defaults to `10`.
      */
     fanIn?: number;
@@ -269,7 +281,9 @@ export interface ShardedReducerDOOptions {
     /**
      * Milliseconds an ingest Durable Object collects deltas before it forwards them one hop.
      * Reads lag behind writes by about `hops * flushIntervalMs`.
-     * Defaults to `25`.
+     * Every busy ingest Durable Object runs one alarm and makes one call per next hop in each interval, and Durable
+     * Objects bill alarms and calls as requests, so a shorter interval costs more requests for a smaller lag.
+     * Defaults to `100`.
      */
     flushIntervalMs?: number;
 
@@ -362,6 +376,29 @@ export interface ShardedReducerDOReadOptions {
 
 // Upper bound of the wait between two flushes of an ingest Durable Object while its deltas fail to reach the next hop.
 const MAX_FLUSH_BACKOFF_MS = 10_000;
+
+// Configurations already warned about, so that a client created on every request logs the warning only once.
+const warnedFanInConfigs = new Set<string>();
+
+function warnIfFanInExceeded({
+    shardGroupName,
+    numIngestShards,
+    numRootShards,
+    fanIn,
+}: Omit<ShardedReducerDOTopology, "role" | "shardId">): void {
+    const maxRootShards = computeShardedReducerMaxRootShards(numIngestShards, fanIn);
+    const config = `${shardGroupName}/${numIngestShards}/${numRootShards}/${fanIn}`;
+    if (numRootShards <= maxRootShards || warnedFanInConfigs.has(config)) {
+        return;
+    }
+    warnedFanInConfigs.add(config);
+    console.warn(
+        `ShardedReducerDO '${shardGroupName}': with numIngestShards=${numIngestShards} and fanIn=${fanIn}, ` +
+            `numRootShards=${numRootShards} is more than ${maxRootShards}, so some ingest Durable Objects can ` +
+            `receive from more than ${fanIn} senders per flush interval. For a new shard group, use at most ` +
+            `${maxRootShards} root shards, more ingest shards, or a larger fanIn.`,
+    );
+}
 
 function shardStubName(shardGroupName: string, role: ShardedReducerDORole, shardId: ShardId): string {
     return `${shardGroupName}-${role}-${shardId}`;
@@ -931,7 +968,7 @@ export class ShardedReducerDO<
     #topology: Omit<ShardedReducerDOTopology, "role" | "shardId">;
 
     constructor(doNamespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
-        const { numIngestShards, numRootShards = 1, fanIn = 10, flushIntervalMs = 25 } = options;
+        const { numIngestShards, numRootShards = 1, fanIn = 10, flushIntervalMs = 100 } = options;
         if (!Number.isInteger(numIngestShards) || numIngestShards <= 0) {
             throw new Error("Invalid numIngestShards, must be an integer greater than 0");
         }
@@ -953,6 +990,7 @@ export class ShardedReducerDO<
         this.#doNamespace = doNamespace;
         this.#shardLocationHintFn = options.shardLocationHintFn;
         this.#topology = { shardGroupName, numIngestShards, numRootShards, fanIn, flushIntervalMs };
+        warnIfFanInExceeded(this.#topology);
     }
 
     /**

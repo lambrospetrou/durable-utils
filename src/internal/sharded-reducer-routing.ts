@@ -47,3 +47,19 @@ export function computeShardedReducerNextHop(
     const parentPosition = Math.floor(position / fanIn) - 1;
     return { role: "ingest", shardId: (parentPosition + offset) % numIngestShards };
 }
+
+/**
+ * @internal
+ * Returns the largest `numRootShards` for which no Durable Object receives from more than `fanIn` senders per flush,
+ * or `Infinity` if every number of roots keeps that bound.
+ *
+ * Only the first `I = floor((N - 1) / fanIn)` positions of a tree have children. The trees of the roots start
+ * `floor(N / R)` positions apart (see `computeShardedReducerNextHop()`), so while `floor(N / R) >= I` the positions
+ * with children of different trees never overlap, and every ingest Durable Object has children in at most one tree.
+ * That holds for `R <= floor(N / I)`. With more roots, an ingest Durable Object can have children in several trees,
+ * and up to `fanIn` senders in each of them. Roots always have at most `fanIn` senders.
+ */
+export function computeShardedReducerMaxRootShards(numIngestShards: number, fanIn: number): number {
+    const positionsWithChildren = Math.floor((numIngestShards - 1) / fanIn);
+    return positionsWithChildren === 0 ? Infinity : Math.floor(numIngestShards / positionsWithChildren);
+}
