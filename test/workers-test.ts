@@ -14,6 +14,7 @@ import {
     ShardedReducerDOPeer,
     ShardedReducerDOTarget,
 } from "../src/do-reducer";
+import { apiUsageOperators, RequestLog, UsageDelta, UsageSummary } from "./reducer-api-usage";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
 export class SQLiteDO extends DurableObject {
@@ -209,6 +210,37 @@ export class StatsReducerDO
     }
 
     async reduceGet(reductionKey: string): Promise<LatencySummary | undefined> {
+        return this.#reducer.get(reductionKey);
+    }
+
+    async alarm(): Promise<void> {
+        await this.#reducer.alarm();
+    }
+}
+
+export class ApiUsageReducerDO
+    extends DurableObject<Env>
+    implements ShardedReducerDOTarget<RequestLog, UsageDelta, UsageSummary>
+{
+    #reducer: ShardedReducerDOPeer<RequestLog, UsageDelta, UsageSummary>;
+
+    constructor(ctx: DurableObjectState, env: Env) {
+        super(ctx, env);
+        this.#reducer = new ShardedReducerDOPeer<RequestLog, UsageDelta, UsageSummary>(ctx, env.ApiUsageReducerDO, {
+            reducer: apiUsageOperators,
+            maxKeysPerBatch: 4,
+        });
+    }
+
+    async reduceIngest(msg: ShardedReducerDOIngestMessage<RequestLog>): Promise<void> {
+        await this.#reducer.ingest(msg);
+    }
+
+    async reduceMerge(msg: ShardedReducerDOMergeMessage<UsageDelta>): Promise<void> {
+        await this.#reducer.merge(msg);
+    }
+
+    async reduceGet(reductionKey: string): Promise<UsageSummary | undefined> {
         return this.#reducer.get(reductionKey);
     }
 

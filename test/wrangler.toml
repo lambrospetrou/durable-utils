@@ -21,8 +21,9 @@ bindings = [
 	{ name = "CASPaxosDO", class_name = "CASPaxosDO" },
 	{ name = "CounterReducerDO", class_name = "CounterReducerDO" },
 	{ name = "StatsReducerDO", class_name = "StatsReducerDO" },
+	{ name = "ApiUsageReducerDO", class_name = "ApiUsageReducerDO" },
 ]
 
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["SQLiteDO", "RegionPlacerDO", "CASPaxosDO", "CounterReducerDO", "StatsReducerDO"]
+new_sqlite_classes = ["SQLiteDO", "RegionPlacerDO", "CASPaxosDO", "CounterReducerDO", "StatsReducerDO", "ApiUsageReducerDO"]
