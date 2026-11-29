@@ -68,12 +68,15 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
     #failNextIngests = 0;
     #mergeDelayMs = 0;
     #mergeCalls = 0;
+    #alarms = 0;
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
         this.#reducer = new ShardedReducerDOPeer<number>(ctx, env.CounterReducerDO, {
             reducer: (a, b) => a + b,
             maxKeysPerBatch: 10,
+            // Small, so that the tests with many keys also flush across several alarms.
+            maxBatchesPerFlush: 2,
         });
     }
 
@@ -105,6 +108,10 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
         return this.#mergeCalls;
     }
 
+    async alarmCount(): Promise<number> {
+        return this.#alarms;
+    }
+
     async deleteReducedKey(reductionKey: string): Promise<boolean> {
         return this.#reducer.delete(reductionKey);
     }
@@ -114,6 +121,8 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
         this.#reducer = new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
             reducer: (a, b) => a + b,
             maxKeysPerBatch: 10,
+            // Small, so that the tests with many keys also flush across several alarms.
+            maxBatchesPerFlush: 2,
         });
     }
 
@@ -146,6 +155,7 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
     }
 
     async alarm(): Promise<void> {
+        this.#alarms++;
         await this.#reducer.alarm();
     }
 }

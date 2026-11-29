@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { ShardedReducerDO, ShardedReducerDOSendOptions } from "../src/do-reducer";
+import { ShardedReducerDO, ShardedReducerDOSendOptions, ShardedReducerDOSendParams } from "../src/do-reducer";
 import { isBillable, reduceLogsLocally, RequestLog, UsageSummary } from "./reducer-api-usage";
 import type { ApiUsageReducerDO } from "./workers-test";
 
@@ -77,6 +77,18 @@ async function sendAll(reducer: ApiUsageReducer, logs: RequestLog[], concurrency
     }
 }
 
+function toWrite(log: RequestLog): ShardedReducerDOSendParams<RequestLog> {
+    return { hashKey: log.clientId, reductionKey: `customer:${log.customerId}`, payload: log };
+}
+
+// The way a Worker sends the logs it collected: one `sendMany()` per durability, with one call per ingest DO.
+async function sendAllBatched(reducer: ApiUsageReducer, logs: RequestLog[]): Promise<void> {
+    const errors = logs.filter((log) => log.status >= 400);
+    const others = logs.filter((log) => log.status < 400);
+    await reducer.sendMany(errors.map(toWrite), { durability: "storage" });
+    await reducer.sendMany(others.map(toWrite), { durability: "memory", maxWritesPerCall: 50 });
+}
+
 async function waitForSummary(
     reducer: ApiUsageReducer,
     customerId: string,
@@ -116,13 +128,18 @@ describe("ShardedReducerDO: per-customer API usage metering", { timeout: 60_000 
         // There is traffic to filter out.
         expect(logs.filter((log) => !isBillable(log)).length).toBeGreaterThan(200);
 
-        // Two rounds: the second round of logs is applied on top of the stored summaries.
+        // Two rounds: the second round of logs is applied on top of the stored summaries. The first round sends one
+        // call per log, the second round sends batches with `sendMany()`.
         const firstRound = 1_000;
         for (const [from, until] of [
             [0, firstRound],
             [firstRound, logs.length],
         ]) {
-            await sendAll(reducer, logs.slice(from, until));
+            if (from === 0) {
+                await sendAll(reducer, logs.slice(from, until));
+            } else {
+                await sendAllBatched(reducer, logs.slice(from, until));
+            }
 
             for (const { customerId } of CUSTOMERS) {
                 const expected = reduceLogsLocally(logsOf(customerId, until));
@@ -156,10 +173,10 @@ describe("ShardedReducerDO: per-customer API usage metering", { timeout: 60_000 
         expect(await reducer.get("customer:hooli")).toBeUndefined();
     });
 
-    it("stores an empty summary for a customer with only filtered traffic", async () => {
+    it("drops filtered traffic without creating a summary", async () => {
         const reducer = new ShardedReducerDO(env.ApiUsageReducerDO, {
             shardGroupName: "api-usage-filtered",
-            numIngestShards: 4,
+            numIngestShards: 1,
             numRootShards: 1,
             flushIntervalMs: 20,
         });
@@ -172,19 +189,47 @@ describe("ShardedReducerDO: per-customer API usage metering", { timeout: 60_000 
             latencyMs: 1,
             userAgent: "internal-monitor/1.0",
         }));
-        await sendAll(reducer, probes);
+        const billable: RequestLog = { ...probes[0], customerId: "sentinel", path: "/v1/orders", userAgent: "curl/8" };
+        await sendAll(reducer, [...probes, billable]);
 
-        // The `ingest` operator cannot drop a write, so filtered writes still create the key, with zero requests.
-        // Filter in the Worker before `send()` to avoid that, and the call to the ingest Durable Object.
-        const expected = reduceLogsLocally(probes);
-        expect(expected.requests).toBe(0);
-        const deadline = Date.now() + 10_000;
-        let summary: UsageSummary | undefined;
-        while (summary === undefined && Date.now() < deadline) {
-            summary = await reducer.get("customer:status-page");
-            await new Promise((resolve) => setTimeout(resolve, 25));
+        // The billable log went through the same ingest DO, so its flushes are done when its summary arrives.
+        expect((await waitForSummary(reducer, "sentinel", 1))?.requests).toBe(1);
+        expect(await reducer.get("customer:status-page")).toBeUndefined();
+    });
+
+    it("rejects all the writes of a sendMany call with an invalid log, and applies the other calls", async () => {
+        const reducer = new ShardedReducerDO(env.ApiUsageReducerDO, {
+            shardGroupName: "api-usage-batches",
+            numIngestShards: 4,
+            numRootShards: 2,
+            flushIntervalMs: 20,
+        });
+        const logs = generateLogs(300, seededRandom(7)).map((log) => ({ ...log, customerId: "batchco" }));
+        const invalid: RequestLog = { ...logs[0], latencyMs: -1 };
+        const writes = [...logs, invalid].map(toWrite);
+
+        const results = await reducer.trySendMany(writes, { maxWritesPerCall: 40 });
+        // One call per ingest DO and chunk of 40 writes.
+        const writesPerShard = new Map<number, number>();
+        for (const write of writes) {
+            const shard = reducer.ingestShardForKey(write.hashKey);
+            writesPerShard.set(shard, (writesPerShard.get(shard) ?? 0) + 1);
         }
-        expect(summary).toEqual(expected);
-        expect(summary!.uniqueClients).toBe(0);
+        const expectedCalls = [...writesPerShard.values()].reduce((sum, n) => sum + Math.ceil(n / 40), 0);
+        expect(results.length).toBe(expectedCalls);
+        expect(results.flatMap((result) => result.writes).length).toBe(writes.length);
+
+        // Only the call with the invalid log failed, and none of its writes were applied.
+        const failed = results.filter((result) => !result.ok);
+        expect(failed.length).toBe(1);
+        expect(failed[0].writes).toContainEqual(toWrite(invalid));
+        const applied = results.filter((result) => result.ok).flatMap((result) => result.writes.map((w) => w.payload));
+        let expected = reduceLogsLocally(applied);
+        expect(await waitForSummary(reducer, "batchco", expected.requests)).toEqual(expected);
+
+        // Sending the failed writes again without the invalid log completes the summary.
+        await reducer.sendMany(failed[0].writes.filter((write) => write.payload.latencyMs >= 0));
+        expected = reduceLogsLocally(logs);
+        expect(await waitForSummary(reducer, "batchco", expected.requests)).toEqual(expected);
     });
 });

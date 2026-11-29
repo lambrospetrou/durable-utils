@@ -7,7 +7,10 @@
 // quota checks, and dashboards then read the summary of a customer with a single call.
 //
 // The reducer shows the parts of a non-trivial aggregation:
-// - Filtering: health checks and internal monitoring traffic are not billable, and the `ingest` operator drops them.
+// - Filtering: health checks and internal monitoring traffic are not billable, and the `ingest` operator drops them
+//   by returning `undefined`.
+// - Validation: a log with a negative latency is a bug in the gateway, and the `ingest` operator throws, which
+//   rejects all the writes of the call.
 // - Several mergeable accumulators in one value: counters, a fixed-bucket latency histogram (for percentiles), a
 //   HyperLogLog sketch (for an approximate count of unique clients), and per-endpoint counts.
 // - Derived fields: the root computes the error rate, the latency percentiles, the unique client estimate, and the
@@ -181,12 +184,11 @@ export function reduceLogsLocally(logs: RequestLog[]): UsageSummary {
 
 export const apiUsageOperators: ShardedReducerDOOperators<RequestLog, UsageDelta, UsageSummary> = {
     ingest: (current, log) => {
-        if (!isBillable(log)) {
-            // A filtered log leaves the delta unchanged. The operator must return a delta, so the first filtered log
-            // of a key starts an empty one, which reaches the root as a summary with zero requests.
-            return current ?? emptyUsage();
+        if (log.latencyMs < 0) {
+            throw new Error(`Invalid request log of '${log.customerId}': negative latency`);
         }
-        return addLog(current ?? emptyUsage(), log);
+        // `undefined` drops the log, and leaves the pending delta as it is.
+        return isBillable(log) ? addLog(current ?? emptyUsage(), log) : undefined;
     },
     combine: combineUsage,
     // The stored state includes the derived fields, which are recomputed from the merged accumulators.

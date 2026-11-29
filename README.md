@@ -226,12 +226,13 @@ Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `lo
 
 > [!IMPORTANT]
 >
-> -   The reducer operators must be associative and commutative.
+> -   The reducer operators must be associative and commutative, and must not change their arguments (return new values).
 > -   Delivery between Durable Objects is at-least-once. A failure after the receiver applied a batch makes the sender send it again, which applies it twice. Use idempotent operators (max, min, set union) if duplicates are not acceptable.
 > -   A sender keeps the deltas that a hop failed to receive and retries them with exponential backoff (up to 10 seconds between attempts).
 > -   `durability: "storage"` (default) persists each write until the next hop acknowledges it. `durability: "memory"` keeps writes only in memory until they reach their root.
 > -   `ShardedReducerDOPeer` uses the Durable Object alarm and the synchronous `ctx.storage.kv` API (SQLite storage backend).
 > -   Never change `numIngestShards`, `numRootShards`, or `fanIn` of a shard group that is in use.
+> -   One alarm sends at most `maxBatchesPerFlush` (default `100`) calls of up to `maxKeysPerBatch` (default `500`) keys, and the next alarm sends the rest right after. Keep `maxBatchesPerFlush * maxFlushAttempts` below the [subrequest limit](https://developers.cloudflare.com/workers/platform/limits/#subrequests) of your plan.
 
 ### Example
 
@@ -290,9 +291,22 @@ const reducer = new ShardedReducerDO(env.COUNTER_REDUCER_DO, {
 // Durable ingest buffering by default ("storage"), or "memory" for maximum throughput:
 await reducer.send({ hashKey: userId, reductionKey: campaignId, payload: 1 }, { durability: "storage" });
 
+// Many writes at once, with one call per ingest Durable Object instead of one call per write:
+await reducer.sendMany(clicks.map((click) => ({ hashKey: click.userId, reductionKey: click.campaignId, payload: 1 })));
+
 // Deterministic single-DO read from the root shard owning `campaignId`:
-const clicks = await reducer.get(campaignId);
+const total = await reducer.get(campaignId);
 ```
+
+### Operators
+
+The single merge function above works when the written value, the deltas, and the stored value have the same type. For anything else, pass the `{ ingest, combine, apply }` operators:
+
+-   `ingest(currentDelta, input, reductionKey)` folds a written value into the pending delta of an ingest Durable Object. Return `undefined` to drop the value, for example to filter it out. A key whose values are all dropped is never stored. Throw to reject the write, and all the writes of the same `sendMany()` call to that ingest Durable Object.
+-   `combine(deltaA, deltaB, reductionKey)` merges two deltas.
+-   `apply(currentState, delta, reductionKey)` applies a delta to the stored value on the root, and can compute derived fields (averages, percentiles) once per batch instead of on every read.
+
+See [`test/reducer-api-usage.ts`](./test/reducer-api-usage.ts) for per-customer API usage metering: it filters out health checks and aggregates request counts, a latency histogram with percentiles, a HyperLogLog estimate of unique clients, and the top paths.
 
 ## Durable Objects Utilities
 

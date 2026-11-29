@@ -6,7 +6,7 @@
 -   Switched the hash function of `StaticShardedDO` from `js-xxhash` to `xxhash-wasm`, which is about 10x faster. Both produce the same xxHash32 values, so keys stay in the same shards. `xxhash-wasm` is a runtime dependency, and the bundler of your Worker (Wrangler, the Cloudflare Vite plugin) selects its Workers build.
 -   Fixed `isErrorRetryable()` to return `false` instead of `undefined` for errors without the `retryable` flag. Before, `tryN()` retried such errors when it used `isErrorRetryable` as `isRetryable`.
 -   Fixed `tryN()` to stop retrying when `isRetryable` returns a falsy value other than `false`.
--   Added `ShardedReducerDO` and `ShardedReducerDOPeer` (`durable-utils/do-reducer`) for very high write throughput aggregations with a single Durable Object to read the aggregated value of each key.
+-   Added `ShardedReducerDO` and `ShardedReducerDOPeer` (`durable-utils/do-reducer`) for very high write throughput aggregations with a single Durable Object to read the aggregated value of each key. `sendMany()` sends many writes with one call per ingest Durable Object, and the `ingest` operator can drop a write by returning `undefined`.
 
 ## 0.3.8 (2026-11-25)
 

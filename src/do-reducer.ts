@@ -21,9 +21,11 @@
  *
  * ## Data flow
  *
- * 1. `ShardedReducerDO.send()` sends a payload to the ingest DO `hash(hashKey) % N`.
- * 2. The ingest DO folds the payload into one pending delta per `reductionKey` (the `ingest` operator) and sets an
- *    alarm `flushIntervalMs` later. All writes for the same key in that window collapse into one delta.
+ * 1. `ShardedReducerDO.send()` sends a payload to the ingest DO `hash(hashKey) % N`, and
+ *    `ShardedReducerDO.sendMany()` sends many payloads with one call per ingest DO.
+ * 2. The ingest DO folds the payload into one pending delta per `reductionKey` (the `ingest` operator, which can also
+ *    drop it) and sets an alarm `flushIntervalMs` later. All writes for the same key in that window collapse into one
+ *    delta.
  * 3. On the alarm, the ingest DO sends its deltas one hop closer to the root of each key, with one batched RPC
  *    call per destination. Intermediate ingest DOs merge the deltas they receive with their own (the `combine`
  *    operator) and forward them on their own alarm.
@@ -87,12 +89,20 @@ export interface ShardedReducerDOTopology {
 }
 
 /**
+ * One client write in a `reduceIngest` call.
+ */
+export interface ShardedReducerDOIngestWrite<Input> {
+    reductionKey: string;
+    payload: Input;
+}
+
+/**
  * Payload of `reduceIngest`, sent by `ShardedReducerDO` to an ingest Durable Object.
+ * The ingest Durable Object applies all the writes of one call, or none of them if an operator throws.
  */
 export interface ShardedReducerDOIngestMessage<Input> {
     topology: ShardedReducerDOTopology;
-    reductionKey: string;
-    payload: Input;
+    writes: Array<ShardedReducerDOIngestWrite<Input>>;
     durability: ShardedReducerDODurability;
 }
 
@@ -126,12 +136,19 @@ export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> ext
 /**
  * Reducer operators for when `Input`, `Delta`, and `State` are different types.
  * `Delta` and `State` values must not be `undefined`, since `undefined` means "no value".
+ *
+ * The operators must not change their arguments. The current delta or state is also kept in storage or in a call
+ * that is in flight, and a change in place corrupts it. Return a new value, or an argument as it is.
  */
 export interface ShardedReducerDOOperators<Input, Delta = Input, State = Delta> {
     /**
      * Folds a client payload into the pending delta of `reductionKey` on an ingest Durable Object.
+     *
+     * Return `undefined` to drop the payload, for example to filter it out. The pending delta stays as it is, and
+     * a key whose payloads are all dropped is never stored or sent to its root. Filtering in the Worker before
+     * `send()` is cheaper when it does not need the pending delta, since it also avoids the call.
      */
-    ingest: (currentDelta: Delta | undefined, input: Input, reductionKey: string) => Delta;
+    ingest: (currentDelta: Delta | undefined, input: Input, reductionKey: string) => Delta | undefined;
 
     /**
      * Merges two deltas of the same `reductionKey`. Must be associative and commutative.
@@ -146,7 +163,7 @@ export interface ShardedReducerDOOperators<Input, Delta = Input, State = Delta> 
 
 /**
  * Single merge function for when `Input`, `Delta`, and `State` are the same type `T`.
- * Must be associative and commutative.
+ * Must be associative and commutative, and must not change its arguments.
  */
 export type ShardedReducerDOMergeFn<T> = (a: T, b: T, reductionKey: string) => T;
 
@@ -165,6 +182,15 @@ export interface ShardedReducerDOPeerBaseOptions {
      * Defaults to `10`.
      */
     flushConcurrency?: number;
+
+    /**
+     * Maximum number of `reduceMerge` RPC calls during one alarm. Deltas that do not fit stay pending, and the next
+     * alarm starts right after this one to send them. Each call makes up to `maxFlushAttempts` subrequests, so keep
+     * `maxBatchesPerFlush * maxFlushAttempts` below the subrequest limit of one invocation of your plan.
+     * See https://developers.cloudflare.com/workers/platform/limits/#subrequests.
+     * Defaults to `100`.
+     */
+    maxBatchesPerFlush?: number;
 
     /**
      * Maximum attempts for one `reduceMerge` RPC call with retryable errors. A batch that still fails goes back to
@@ -299,6 +325,32 @@ export interface ShardedReducerDOSendOptions {
 }
 
 /**
+ * Options of `ShardedReducerDO.sendMany()` and `ShardedReducerDO.trySendMany()`.
+ */
+export interface ShardedReducerDOSendManyOptions extends ShardedReducerDOSendOptions {
+    /**
+     * Maximum number of concurrent calls to the ingest Durable Objects.
+     * Defaults to `10`.
+     */
+    concurrency?: number;
+
+    /**
+     * Maximum number of writes in one call to an ingest Durable Object.
+     * Defaults to `500`.
+     */
+    maxWritesPerCall?: number;
+}
+
+/**
+ * Result of one call to an ingest Durable Object in `ShardedReducerDO.trySendMany()`, with the writes of the call.
+ * The ingest Durable Object applies all the writes of a call, or none of them if the call fails before it stores
+ * them (see `ShardedReducerDOSendOptions.shouldRetry` for the case when the call fails after that).
+ */
+export type ShardedReducerDOSendManyResult<Input> = TryResult<void> & {
+    writes: Array<ShardedReducerDOSendParams<Input>>;
+};
+
+/**
  * Options of `ShardedReducerDO.get()` and `ShardedReducerDO.tryGet()`.
  */
 export interface ShardedReducerDOReadOptions {
@@ -363,6 +415,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #maxKeysPerBatch: number;
     #flushConcurrency: number;
     #maxFlushAttempts: number;
+    #maxBatchesPerFlush: number;
     #storagePrefix: string;
     #shardLocationHintFn?: (role: ShardedReducerDORole, shard: ShardId) => DurableObjectLocationHint | undefined;
 
@@ -398,6 +451,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         const maxKeysPerBatch = options.maxKeysPerBatch ?? 500;
         const flushConcurrency = options.flushConcurrency ?? 10;
         const maxFlushAttempts = options.maxFlushAttempts ?? 3;
+        const maxBatchesPerFlush = options.maxBatchesPerFlush ?? 100;
         const storagePrefix = options.storagePrefix ?? "__du_reducer:";
 
         if (!Number.isInteger(maxKeysPerBatch) || maxKeysPerBatch <= 0) {
@@ -409,6 +463,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         if (!Number.isInteger(maxFlushAttempts) || maxFlushAttempts <= 0) {
             throw new Error("Invalid maxFlushAttempts, must be an integer greater than 0");
         }
+        if (!Number.isInteger(maxBatchesPerFlush) || maxBatchesPerFlush <= 0) {
+            throw new Error("Invalid maxBatchesPerFlush, must be an integer greater than 0");
+        }
         if (!storagePrefix) {
             throw new Error("Invalid storagePrefix, must not be empty");
         }
@@ -419,12 +476,14 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         this.#maxKeysPerBatch = maxKeysPerBatch;
         this.#flushConcurrency = flushConcurrency;
         this.#maxFlushAttempts = maxFlushAttempts;
+        this.#maxBatchesPerFlush = maxBatchesPerFlush;
         this.#storagePrefix = storagePrefix;
         this.#shardLocationHintFn = options.shardLocationHintFn;
     }
 
     /**
-     * Handles a client write sent by `ShardedReducerDO.send()`. Call it from `reduceIngest`.
+     * Handles the client writes sent by `ShardedReducerDO.send()` and `ShardedReducerDO.sendMany()`.
+     * Call it from `reduceIngest`.
      */
     async ingest(msg: ShardedReducerDOIngestMessage<Input>): Promise<void> {
         if (msg.topology.role !== "ingest") {
@@ -432,14 +491,29 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         this.#load(msg.topology);
 
-        // Storage is written before memory, so that a failed operator or write leaves no partial change behind.
-        const key = msg.reductionKey;
-        if (msg.durability === "memory") {
-            this.#memoryPending.set(key, this.#operators.ingest(this.#memoryPending.get(key), msg.payload, key));
-        } else {
-            const pending = this.#operators.ingest(this.#durablePending.get(key), msg.payload, key);
-            this.#persistDurable(key, pending);
-            this.#durablePending.set(key, pending);
+        // Compute all the new deltas before storage and memory change, so that an operator that throws leaves no
+        // write of the call applied. Storage is written before memory, so that a failed write leaves no change.
+        const pending = msg.durability === "memory" ? this.#memoryPending : this.#durablePending;
+        const updates = new Map<string, Delta>();
+        for (const { reductionKey: key, payload } of msg.writes) {
+            const delta = this.#operators.ingest(updates.has(key) ? updates.get(key) : pending.get(key), payload, key);
+            // `undefined` drops the payload.
+            if (delta !== undefined) {
+                updates.set(key, delta);
+            }
+        }
+        if (updates.size === 0) {
+            return;
+        }
+        if (msg.durability !== "memory") {
+            this.#ctx.storage.transactionSync(() => {
+                for (const [key, delta] of updates) {
+                    this.#persistDurable(key, delta);
+                }
+            });
+        }
+        for (const [key, delta] of updates) {
+            pending.set(key, delta);
         }
         await this.#scheduleFlush();
     }
@@ -527,8 +601,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         this.#durableInflight.clear();
 
-        // Drain all pending deltas before the first `await`. Writes that arrive while the RPC calls below are in
-        // flight start new pending deltas, and the next alarm sends them.
+        // Group the pending deltas by next hop, and take the deltas of this flush out of pending before the first
+        // `await`. Writes that arrive while the RPC calls below are in flight start new pending deltas, and the next
+        // alarm sends them.
         // The next hop depends only on the root of the key, so it is computed once per root. Different roots can
         // share the same next hop, and their keys go into the same batches.
         const groupsByRoot: Array<FlushBatch<Delta> | undefined> = new Array(topology.numRootShards);
@@ -552,7 +627,6 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             group.items.push({ key, durable, memory });
         };
         for (const [key, durable] of this.#durablePending) {
-            this.#durableInflight.set(key, durable);
             addItem(key, durable, this.#memoryPending.get(key));
         }
         for (const [key, memory] of this.#memoryPending) {
@@ -560,15 +634,39 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 addItem(key, undefined, memory);
             }
         }
-        this.#durablePending.clear();
-        this.#memoryPending.clear();
 
-        const batches: Array<FlushBatch<Delta>> = [];
-        for (const { hop, items } of groupsByHop.values()) {
+        // At most `maxBatchesPerFlush` calls per alarm, to stay within the subrequest limit of one invocation. The
+        // batches are taken round-robin across the next hops, so that a hop with many keys does not delay the others.
+        // The keys are in insertion order, so the oldest pending deltas go first, and the rest wait for the next alarm.
+        const chunksByHop = Array.from(groupsByHop.values(), ({ hop, items }) => {
+            const chunks: Array<FlushBatch<Delta>> = [];
             for (let i = 0; i < items.length; i += this.#maxKeysPerBatch) {
-                batches.push({ hop, items: items.slice(i, i + this.#maxKeysPerBatch) });
+                chunks.push({ hop, items: items.slice(i, i + this.#maxKeysPerBatch) });
+            }
+            return chunks;
+        });
+        const batches: Array<FlushBatch<Delta>> = [];
+        for (let round = 0; batches.length < this.#maxBatchesPerFlush; round++) {
+            const before = batches.length;
+            for (const chunks of chunksByHop) {
+                if (round < chunks.length && batches.length < this.#maxBatchesPerFlush) {
+                    batches.push(chunks[round]);
+                }
+            }
+            if (batches.length === before) {
+                break;
             }
         }
+        for (const { items } of batches) {
+            for (const { key, durable } of items) {
+                if (durable !== undefined) {
+                    this.#durableInflight.set(key, durable);
+                }
+                this.#durablePending.delete(key);
+                this.#memoryPending.delete(key);
+            }
+        }
+        const backlog = this.#durablePending.size > 0 || this.#memoryPending.size > 0;
 
         // Every batch is attempted, and all the calls complete before `alarm()` returns. A call that is still in
         // flight after `alarm()` ends would race with the next alarm and send its deltas twice.
@@ -605,20 +703,16 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             const capMs = Math.min(topology.flushIntervalMs * 2 ** Math.min(this.#flushFailures, 30), maxDelayMs);
             // Half fixed and half random ("equal jitter"), so that the delay never drops below half the cap.
             const delayMs = Math.ceil(capMs / 2) + Math.floor(Math.random() * Math.ceil(capMs / 2));
-            // Set before the `await`, so that writes in the meantime do not move the alarm earlier.
-            this.#flushScheduled = true;
-            try {
-                await this.#ctx.storage.setAlarm(Date.now() + delayMs);
-            } catch (err) {
-                this.#flushScheduled = false;
-                throw err;
-            }
+            await this.#setFlushAlarm(Date.now() + delayMs);
             return;
         }
         this.#flushFailures = 0;
 
-        // Writes that arrived during the flush are pending again.
-        if (this.#durablePending.size > 0 || this.#memoryPending.size > 0) {
+        if (backlog) {
+            // More deltas than one flush can send. The next flush starts right away.
+            await this.#setFlushAlarm(Date.now());
+        } else if (this.#durablePending.size > 0 || this.#memoryPending.size > 0) {
+            // Writes that arrived during the flush.
             await this.#scheduleFlush();
         }
     }
@@ -726,6 +820,18 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         this.#ctx.storage.kv.put<StoredBox<Delta>>(this.#pendingKey(key), {
             v: this.#combine(key, this.#durableInflight.get(key), pending)!,
         });
+    }
+
+    // Sets the alarm to `flushAt`, also when it is later than the current alarm, and keeps it there until it fires:
+    // `#flushScheduled` is set before the `await`, so that writes in the meantime do not move the alarm.
+    async #setFlushAlarm(flushAt: number): Promise<void> {
+        this.#flushScheduled = true;
+        try {
+            await this.#ctx.storage.setAlarm(flushAt);
+        } catch (err) {
+            this.#flushScheduled = false;
+            throw err;
+        }
     }
 
     // Sets the alarm at most once per flush interval. An earlier alarm is kept, a later alarm is moved forward.
@@ -899,14 +1005,7 @@ export class ShardedReducerDO<
         params: ShardedReducerDOSendParams<Input>,
         options?: ShardedReducerDOSendOptions,
     ): Promise<TryResult<void>> {
-        const shard = this.ingestShardForKey(params.hashKey);
-        const msg: ShardedReducerDOIngestMessage<Input> = {
-            topology: { ...this.#topology, role: "ingest", shardId: shard },
-            reductionKey: params.reductionKey,
-            payload: params.payload,
-            durability: options?.durability ?? "storage",
-        };
-        return await this.#tryCall("ingest", shard, options?.shouldRetry, (target) => target.reduceIngest(msg));
+        return await this.#trySendToShard(this.ingestShardForKey(params.hashKey), [params], options);
     }
 
     /**
@@ -916,6 +1015,74 @@ export class ShardedReducerDO<
         const result = await this.trySend(params, options);
         if (!result.ok) {
             throw result.error;
+        }
+    }
+
+    /**
+     * Sends many writes with one call per ingest Durable Object, instead of one call per write.
+     * Use it when one request produces many writes, or to send writes that a Worker collected.
+     *
+     * The writes are grouped by the ingest Durable Object of their `hashKey`, in chunks of at most
+     * `maxWritesPerCall`, and each call applies all its writes or none of them.
+     * @returns One `TryResult` per call, with its writes, instead of throwing errors. Retry the writes of the failed
+     *          calls to send them again.
+     */
+    async trySendMany(
+        writes: Array<ShardedReducerDOSendParams<Input>>,
+        options?: ShardedReducerDOSendManyOptions,
+    ): Promise<Array<ShardedReducerDOSendManyResult<Input>>> {
+        const concurrency = options?.concurrency ?? 10;
+        const maxWritesPerCall = options?.maxWritesPerCall ?? 500;
+        if (!Number.isInteger(concurrency) || concurrency <= 0) {
+            throw new Error("Invalid concurrency, must be an integer greater than 0");
+        }
+        if (!Number.isInteger(maxWritesPerCall) || maxWritesPerCall <= 0) {
+            throw new Error("Invalid maxWritesPerCall, must be an integer greater than 0");
+        }
+
+        const writesByShard = new Map<ShardId, Array<ShardedReducerDOSendParams<Input>>>();
+        for (const write of writes) {
+            const shard = this.ingestShardForKey(write.hashKey);
+            let shardWrites = writesByShard.get(shard);
+            if (!shardWrites) {
+                shardWrites = [];
+                writesByShard.set(shard, shardWrites);
+            }
+            shardWrites.push(write);
+        }
+        const calls: Array<{ shard: ShardId; writes: Array<ShardedReducerDOSendParams<Input>> }> = [];
+        for (const [shard, shardWrites] of writesByShard) {
+            for (let i = 0; i < shardWrites.length; i += maxWritesPerCall) {
+                calls.push({ shard, writes: shardWrites.slice(i, i + maxWritesPerCall) });
+            }
+        }
+
+        const results: Array<ShardedReducerDOSendManyResult<Input>> = new Array(calls.length);
+        let nextCall = 0;
+        const sendNext = async (): Promise<void> => {
+            while (nextCall < calls.length) {
+                const index = nextCall++;
+                const { shard, writes: callWrites } = calls[index];
+                const result = await this.#trySendToShard(shard, callWrites, options);
+                results[index] = { ...result, writes: callWrites };
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, calls.length) }, sendNext));
+        return results;
+    }
+
+    /**
+     * Sends many writes with one call per ingest Durable Object, see `trySendMany()`.
+     * All the calls complete before it returns. Throws the error of the first failed call, and the writes of the
+     * calls that succeeded stay applied. Use `trySendMany()` to know which writes to send again.
+     */
+    async sendMany(
+        writes: Array<ShardedReducerDOSendParams<Input>>,
+        options?: ShardedReducerDOSendManyOptions,
+    ): Promise<void> {
+        const failed = (await this.trySendMany(writes, options)).find((result) => !result.ok);
+        if (failed && !failed.ok) {
+            throw failed.error;
         }
     }
 
@@ -942,6 +1109,19 @@ export class ShardedReducerDO<
 
     //////////////////////////////////////////////////////
     // INTERNAL IMPLEMENTATION
+
+    async #trySendToShard(
+        shard: ShardId,
+        writes: Array<ShardedReducerDOSendParams<Input>>,
+        options: ShardedReducerDOSendOptions | undefined,
+    ): Promise<TryResult<void>> {
+        const msg: ShardedReducerDOIngestMessage<Input> = {
+            topology: { ...this.#topology, role: "ingest", shardId: shard },
+            writes: writes.map(({ reductionKey, payload }) => ({ reductionKey, payload })),
+            durability: options?.durability ?? "storage",
+        };
+        return await this.#tryCall("ingest", shard, options?.shouldRetry, (target) => target.reduceIngest(msg));
+    }
 
     async #tryCall<R>(
         role: ShardedReducerDORole,

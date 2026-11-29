@@ -75,6 +75,13 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
                 () =>
                     new ShardedReducerDOPeer<number>(fakeState, env.CounterReducerDO, {
                         reducer: (a, b) => a + b,
+                        maxBatchesPerFlush: 0,
+                    }),
+            ).toThrowError("Invalid maxBatchesPerFlush, must be an integer greater than 0");
+            expect(
+                () =>
+                    new ShardedReducerDOPeer<number>(fakeState, env.CounterReducerDO, {
+                        reducer: (a, b) => a + b,
                         storagePrefix: "",
                     }),
             ).toThrowError("Invalid storagePrefix, must not be empty");
@@ -309,6 +316,71 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
                 );
                 expect(val).toBe(k + 1);
             }
+        });
+
+        it("sends at most maxBatchesPerFlush calls per alarm, and flushes the backlog on the following alarms", async () => {
+            // CounterReducerDO sets maxKeysPerBatch: 10 and maxBatchesPerFlush: 2, so 100 keys need 10 calls and at
+            // least 5 alarms of the single ingest DO.
+            const group = "flush-cap";
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: group,
+                numIngestShards: 1,
+                numRootShards: 1,
+                flushIntervalMs: 1_000,
+            });
+            const totalKeys = 100;
+            await reducer.sendMany(
+                Array.from({ length: totalKeys }, (_, k) => ({ hashKey: "h", reductionKey: `k-${k}`, payload: k + 1 })),
+            );
+
+            for (let k = 0; k < totalKeys; k++) {
+                expect(
+                    await waitForValue(
+                        () => reducer.get(`k-${k}`),
+                        (v) => v === k + 1,
+                    ),
+                ).toBe(k + 1);
+            }
+            const ingest = stubByName(env.CounterReducerDO, `${group}-ingest-0`);
+            const root = stubByName(env.CounterReducerDO, `${group}-root-0`);
+            expect(await root.mergeCallCount()).toBe(10);
+            expect(await ingest.alarmCount()).toBeGreaterThanOrEqual(5);
+            expect(await ingest.storagePendingCount()).toBe(0);
+        });
+
+        it("sendMany groups writes per ingest DO and reduces them like single sends", async () => {
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: "send-many",
+                numIngestShards: 8,
+                numRootShards: 2,
+                fanIn: 3,
+                flushIntervalMs: 20,
+            });
+            const writes = Array.from({ length: 400 }, (_, i) => ({
+                hashKey: `user-${i}`,
+                reductionKey: `campaign-${i % 5}`,
+                payload: 1 + (i % 3),
+            }));
+            const results = await reducer.trySendMany(writes, { durability: "memory", concurrency: 3 });
+            expect(results.every((result) => result.ok)).toBe(true);
+            expect(new Set(results.map((result) => result.shard)).size).toBe(results.length);
+            expect(results.length).toBe(new Set(writes.map((w) => reducer.ingestShardForKey(w.hashKey))).size);
+
+            for (let c = 0; c < 5; c++) {
+                const expected = writes
+                    .filter((w) => w.reductionKey === `campaign-${c}`)
+                    .reduce((sum, w) => sum + w.payload, 0);
+                expect(
+                    await waitForValue(
+                        () => reducer.get(`campaign-${c}`),
+                        (v) => v === expected,
+                    ),
+                ).toBe(expected);
+            }
+
+            expect(await reducer.trySendMany([])).toEqual([]);
+            await expect(reducer.trySendMany(writes, { concurrency: 0 })).rejects.toThrowError(/concurrency/);
+            await expect(reducer.trySendMany(writes, { maxWritesPerCall: 0 })).rejects.toThrowError(/maxWritesPerCall/);
         });
 
         it("isolates independent shardGroupName instances in the same namespace", async () => {
