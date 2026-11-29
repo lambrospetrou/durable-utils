@@ -20,5 +20,5 @@ export function stubByName<T extends Rpc.DurableObjectBranded | undefined>(
  * @param err
  */
 export function isErrorRetryable(err: unknown): boolean {
-    return (err as any)?.retryable && !((err as any)?.overloaded);
+    return !!(err as any)?.retryable && !(err as any)?.overloaded;
 }

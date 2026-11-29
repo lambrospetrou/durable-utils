@@ -9,6 +9,7 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 -   [Install](#install)
 -   [SQLite Schema migrations](#sqlite-schema-migrations)
 -   [StaticShardedDO](#staticshardeddo)
+-   [ShardedReducerDO](#shardedreducerdo)
 -   [Durable Objects Utilities](#durable-objects-utilities)
 -   [Retry Utilities](#retry-utilities)
 
@@ -17,6 +18,9 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 ```sh
 npm install durable-utils
 ```
+
+The package is ESM-only (`import`), and it does not support `require()`.
+It depends on [`xxhash-wasm`](https://github.com/jungomi/xxhash-wasm), which your bundler (Wrangler or the Cloudflare Vite plugin) resolves to its Workers build that imports a precompiled `.wasm` module.
 
 ## SQLite Schema migrations
 
@@ -207,6 +211,109 @@ describe("shardGroupName", async () => {
     });
 });
 ```
+
+## ShardedReducerDO
+
+`ShardedReducerDO` and `ShardedReducerDOPeer` aggregate very high write throughput per key, while every key keeps one Durable Object that you can read to get its latest aggregated value.
+
+A shard group uses `R + N` Durable Objects:
+
+-   `N` (`numIngestShards`) ingest Durable Objects receive the writes, spread by hashing `hashKey`.
+-   Each ingest Durable Object folds the writes into one delta per `reductionKey` for `flushIntervalMs`, then forwards its deltas towards the root of each key on a Durable Object alarm. Each root has a static tree over the ingest Durable Objects, in which a root receives from at most `fanIn` senders per flush interval, and intermediate hops merge the deltas further.
+-   `R` (`numRootShards`) root Durable Objects store the reduced value of each `reductionKey` (`hash(reductionKey) % R`). They never receive raw writes, and a read is a single call to one of them.
+
+Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `log_fanIn(N)` (2 hops for `N = 100`, `fanIn = 10`).
+
+Sizing:
+
+-   Pick `N` so that each ingest Durable Object stays well below the [soft limit of about 1,000 requests per second](https://developers.cloudflare.com/durable-objects/platform/limits/) of a Durable Object, for example `N = 100` for 50,000 writes per second.
+-   Keep `numRootShards <= floor(N / floor((N - 1) / fanIn))`, which is 11 for `N = 100` and `fanIn = 10`. Then no Durable Object receives from more than `fanIn` senders per flush interval. With more roots, the trees of the roots overlap and some ingest Durable Objects receive from more senders, and the `ShardedReducerDO` constructor logs a warning.
+-   `flushIntervalMs` (default `100`) trades cost for lag. Every busy ingest Durable Object runs one alarm and makes one call per next hop in each interval, and Durable Objects bill both as requests. For one hot key with `N = 100`, that is 200 requests per interval: 2,000 per second at `100` ms, 200 per second at `1000` ms.
+-   For keys with less than a few hundred writes per second, a single Durable Object per key is simpler and cheaper: a lone write takes up to `1 + hops` calls here.
+
+> [!IMPORTANT]
+>
+> -   The reducer operators must be associative and commutative, and must not change their arguments (return new values).
+> -   Delivery between Durable Objects is at-least-once. A failure after the receiver applied a batch makes the sender send it again, which applies it twice. Use idempotent operators (max, min, set union) if duplicates are not acceptable.
+> -   A sender keeps the deltas that a hop failed to receive and retries them with exponential backoff (up to 10 seconds between attempts).
+> -   `durability: "storage"` (default) persists each write until the next hop acknowledges it. `durability: "memory"` keeps writes only in memory until they reach their root.
+> -   `ShardedReducerDOPeer` uses the Durable Object alarm and the synchronous `ctx.storage.kv` API (SQLite storage backend).
+> -   Never change `numIngestShards`, `numRootShards`, or `fanIn` of a shard group that is in use.
+> -   One alarm sends at most `maxBatchesPerFlush` (default `100`) calls of up to `maxKeysPerBatch` (default `500`) keys, and the next alarm sends the rest right after. Keep `maxBatchesPerFlush * maxFlushAttempts` below the [subrequest limit](https://developers.cloudflare.com/workers/platform/limits/#subrequests) of your plan.
+
+### Example
+
+In your Durable Object class, instantiate `ShardedReducerDOPeer` and delegate `reduceIngest`, `reduceMerge`, `reduceGet`, and `alarm`:
+
+```typescript
+import { DurableObject } from "cloudflare:workers";
+import {
+    ShardedReducerDOIngestMessage,
+    ShardedReducerDOMergeMessage,
+    ShardedReducerDOPeer,
+    ShardedReducerDOTarget,
+} from "durable-utils/do-reducer";
+
+export class CounterReducerDO extends DurableObject<Env> implements ShardedReducerDOTarget<number> {
+    #reducer: ShardedReducerDOPeer<number>;
+
+    constructor(ctx: DurableObjectState, env: Env) {
+        super(ctx, env);
+        this.#reducer = new ShardedReducerDOPeer<number>(ctx, env.COUNTER_REDUCER_DO, {
+            reducer: (a, b) => a + b,
+        });
+    }
+
+    async reduceIngest(msg: ShardedReducerDOIngestMessage<number>): Promise<void> {
+        await this.#reducer.ingest(msg);
+    }
+
+    async reduceMerge(msg: ShardedReducerDOMergeMessage<number>): Promise<void> {
+        await this.#reducer.merge(msg);
+    }
+
+    async reduceGet(reductionKey: string): Promise<number | undefined> {
+        return this.#reducer.get(reductionKey);
+    }
+
+    async alarm(): Promise<void> {
+        await this.#reducer.alarm();
+    }
+}
+```
+
+In your Worker (or another Durable Object), use `ShardedReducerDO` to write and read:
+
+```typescript
+import { ShardedReducerDO } from "durable-utils/do-reducer";
+
+const reducer = new ShardedReducerDO(env.COUNTER_REDUCER_DO, {
+    shardGroupName: "campaign-clicks",
+    numIngestShards: 100,
+    numRootShards: 10,
+    fanIn: 10,
+    flushIntervalMs: 100,
+});
+
+// Durable ingest buffering by default ("storage"), or "memory" for maximum throughput:
+await reducer.send({ hashKey: userId, reductionKey: campaignId, payload: 1 }, { durability: "storage" });
+
+// Many writes at once, with one call per ingest Durable Object instead of one call per write:
+await reducer.sendMany(clicks.map((click) => ({ hashKey: click.userId, reductionKey: click.campaignId, payload: 1 })));
+
+// Deterministic single-DO read from the root shard owning `campaignId`:
+const total = await reducer.get(campaignId);
+```
+
+### Operators
+
+The single merge function above works when the written value, the deltas, and the stored value have the same type. For anything else, pass the `{ ingest, combine, apply }` operators:
+
+-   `ingest(currentDelta, input, reductionKey)` folds a written value into the pending delta of an ingest Durable Object. Return `undefined` to drop the value, for example to filter it out. A key whose values are all dropped is never stored. Throw to reject the write, and all the writes of the same `sendMany()` call to that ingest Durable Object.
+-   `combine(deltaA, deltaB, reductionKey)` merges two deltas.
+-   `apply(currentState, delta, reductionKey)` applies a delta to the stored value on the root, and can compute derived fields (averages, percentiles) once per batch instead of on every read.
+
+See [`test/reducer-api-usage.ts`](./test/reducer-api-usage.ts) for per-customer API usage metering: it filters out health checks and aggregates request counts, a latency histogram with percentiles, a HyperLogLog estimate of unique clients, and the top paths.
 
 ## Durable Objects Utilities
 

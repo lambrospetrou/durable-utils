@@ -10,4 +10,11 @@ describe("do-utils:isErrorRetryable", async () => {
         expect(isErrorRetryable({ retryable: false, overloaded: true })).toBe(false);
         expect(isErrorRetryable({ retryable: true, overloaded: true })).toBe(false);
     });
+
+    it("returns false, not undefined, for errors without the retryable flag", async () => {
+        expect(isErrorRetryable(new Error("boom"))).toBe(false);
+        expect(isErrorRetryable({})).toBe(false);
+        expect(isErrorRetryable(undefined)).toBe(false);
+        expect(isErrorRetryable(null)).toBe(false);
+    });
 });
