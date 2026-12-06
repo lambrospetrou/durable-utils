@@ -1,11 +1,17 @@
 import { env } from "cloudflare:workers";
-import { assert, describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 import { ShardedReducerDO, ShardedReducerDOPeer } from "../src/do-reducer";
-import {
-    computeShardedReducerMaxRootShards,
-    computeShardedReducerNextHop,
-} from "../src/internal/sharded-reducer-routing";
+import { computeShardedReducerNextHop } from "../src/internal/sharded-reducer-routing";
 import { stubByName } from "../src/do-utils";
+
+function hashKeyForShard(reducer: ShardedReducerDO<any, any, any>, shard: number): string {
+    for (let i = 0; ; i++) {
+        const key = `hash-key-${shard}-${i}`;
+        if (reducer.ingestShardForKey(key) === shard) {
+            return key;
+        }
+    }
+}
 
 async function waitForValue<T>(
     readFn: () => Promise<T>,
@@ -22,6 +28,27 @@ async function waitForValue<T>(
         await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return lastValue;
+}
+
+function reducerPeerWithFailingAlarm() {
+    const values = new Map<string, unknown>();
+    const storage = {
+        kv: {
+            get: (key: string) => values.get(key),
+            put: (key: string, value: unknown) => {
+                values.set(key, value);
+            },
+        },
+        getAlarm: async () => null,
+        setAlarm: async () => {
+            throw new Error("simulated-set-alarm-error");
+        },
+    };
+    const ctx = { storage } as unknown as DurableObjectState;
+    const peer = new ShardedReducerDOPeer<number>(ctx, env.CounterReducerDO, {
+        reducer: (a, b) => a + b,
+    });
+    return { peer, values };
 }
 
 describe("ShardedReducerDO", { timeout: 25_000 }, () => {
@@ -90,20 +117,24 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             ).toThrowError("Invalid storagePrefix, must not be empty");
         });
 
-        it("warns once when numRootShards makes ingest DOs exceed fanIn senders", () => {
-            const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-            try {
-                const options = { shardGroupName: "fan-in-warning", numIngestShards: 100, fanIn: 10 };
-                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 11 });
-                expect(warn).not.toHaveBeenCalled();
-
-                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 12 });
-                new ShardedReducerDO(env.CounterReducerDO, { ...options, numRootShards: 12 });
-                expect(warn).toHaveBeenCalledTimes(1);
-                expect(warn.mock.calls[0][0]).toMatch(/numRootShards=12 is more than 11/);
-            } finally {
-                warn.mockRestore();
-            }
+        it("does not keep a durable write when its flush alarm cannot be scheduled", async () => {
+            const { peer, values } = reducerPeerWithFailingAlarm();
+            await expect(
+                peer.ingest({
+                    topology: {
+                        shardGroupName: "alarm-failure",
+                        role: "ingest",
+                        shardId: 0,
+                        numIngestShards: 1,
+                        numRootShards: 1,
+                        fanIn: 2,
+                        flushIntervalMs: 25,
+                    },
+                    writes: [{ reductionKey: "k", payload: 1 }],
+                    durability: "storage",
+                }),
+            ).rejects.toThrowError("simulated-set-alarm-error");
+            expect(values.has("__du_reducer:p:k")).toBe(false);
         });
 
         it("exposes configured shard dimensions", () => {
@@ -149,7 +180,7 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
                         let current = s;
                         let hops = 0;
                         while (true) {
-                            const next = computeShardedReducerNextHop(current, r, N, R, X);
+                            const next = computeShardedReducerNextHop(current, r, X);
                             hops++;
                             const receiver = `${next.role}-${next.shardId}`;
                             if (!senders.has(receiver)) senders.set(receiver, new Set());
@@ -173,52 +204,41 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             }
         });
 
-        it("keeps every DO at fanIn senders while numRootShards is at most computeShardedReducerMaxRootShards", () => {
-            // Distinct senders of the busiest DO in one flush, when every ingest DO has keys of every root.
-            const maxSenders = (N: number, R: number, X: number): number => {
-                const senders = new Map<string, Set<number>>();
-                for (let s = 0; s < N; s++) {
-                    for (let r = 0; r < R; r++) {
-                        const next = computeShardedReducerNextHop(s, r, N, R, X);
-                        const receiver = `${next.role}-${next.shardId}`;
-                        if (!senders.has(receiver)) senders.set(receiver, new Set());
-                        senders.get(receiver)!.add(s);
-                    }
-                }
-                return Math.max(...[...senders.values()].map((set) => set.size));
-            };
+        it("keeps total sender fan-in bounded when writes for all roots are active", () => {
+            const cases = [
+                { N: 100, R: 20, X: 10 },
+                { N: 30, R: 50, X: 4 },
+                { N: 100, R: 100, X: 10 },
+                { N: 14, R: 3, X: 3 },
+            ];
 
-            for (const X of [2, 3, 4, 10]) {
-                for (let N = 1; N <= 60; N++) {
-                    const maxR = computeShardedReducerMaxRootShards(N, X);
-                    for (let R = 1; R <= Math.min(maxR, 2 * N); R++) {
-                        expect(maxSenders(N, R, X), `N=${N} R=${R} X=${X}`).toBeLessThanOrEqual(X);
+            for (const { N, R, X } of cases) {
+                for (let receiver = 0; receiver < N; receiver++) {
+                    const senders = new Set<number>();
+                    for (let r = 0; r < R; r++) {
+                        for (let s = 0; s < N; s++) {
+                            const next = computeShardedReducerNextHop(s, r, X);
+                            if (next.role === "ingest" && next.shardId === receiver) {
+                                senders.add(s);
+                            }
+                        }
                     }
+                    expect(senders.size).toBeLessThanOrEqual(X);
                 }
             }
-
-            // The limit is tight for the common configurations.
-            expect(computeShardedReducerMaxRootShards(100, 10)).toBe(11);
-            expect(maxSenders(100, 11, 10)).toBe(10);
-            expect(maxSenders(100, 12, 10)).toBe(20);
-            expect(computeShardedReducerMaxRootShards(10, 10)).toBe(Infinity);
         });
 
-        it("uses different ingest shards as gateways for different roots", () => {
+        it("balances the receivers of an incomplete tree level", () => {
             const N = 100;
-            const R = 10;
             const X = 10;
-            const gatewaysPerShard = new Map<number, number>();
-            for (let r = 0; r < R; r++) {
-                for (let s = 0; s < N; s++) {
-                    if (computeShardedReducerNextHop(s, r, N, R, X).role === "root") {
-                        gatewaysPerShard.set(s, (gatewaysPerShard.get(s) ?? 0) + 1);
-                    }
+            const senderCounts = new Array<number>(N).fill(0);
+            for (let s = 0; s < N; s++) {
+                const next = computeShardedReducerNextHop(s, 0, X);
+                if (next.role === "ingest") {
+                    senderCounts[next.shardId]++;
                 }
             }
-            // Every ingest shard is a gateway of exactly one root.
-            expect(gatewaysPerShard.size).toBe(N);
-            expect([...gatewaysPerShard.values()].every((count) => count === 1)).toBe(true);
+            expect(senderCounts.slice(0, X)).toEqual(new Array<number>(X).fill(9));
         });
     });
 
@@ -513,6 +533,37 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             ).toBe(0);
         });
 
+        it("keeps the memory part of a mixed delta out of storage at intermediate hops", async () => {
+            const group = "mixed-durability-intermediate";
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: group,
+                numIngestShards: 4,
+                numRootShards: 1,
+                fanIn: 2,
+                flushIntervalMs: 150,
+            });
+
+            // With N=4 and fanIn=2, ingest shard 2 forwards through ingest shard 0.
+            const leafHashKey = hashKeyForShard(reducer, 2);
+            const intermediateStub = stubByName(env.CounterReducerDO, `${group}-ingest-0`);
+
+            await reducer.send({ hashKey: leafHashKey, reductionKey: "mixed", payload: 15 }, { durability: "memory" });
+            await reducer.send({ hashKey: leafHashKey, reductionKey: "mixed", payload: 20 }, { durability: "storage" });
+
+            const persistedAtIntermediate = await waitForValue(
+                () => intermediateStub.storagePendingValue("mixed"),
+                (v) => v !== undefined,
+            );
+            expect(persistedAtIntermediate).toBe(20);
+
+            expect(
+                await waitForValue(
+                    () => reducer.get("mixed"),
+                    (v) => v === 35,
+                ),
+            ).toBe(35);
+        });
+
         it("recovers durable pending deltas after a restart and loses memory-only deltas", async () => {
             const group = "restart-recovery";
             const reducer = new ShardedReducerDO(env.CounterReducerDO, {
@@ -695,6 +746,42 @@ describe("ShardedReducerDO", { timeout: 25_000 }, () => {
             await expect(rConflicting.send({ hashKey: "same", reductionKey: "k", payload: 1 })).rejects.toThrowError(
                 /topology mismatch/,
             );
+        });
+
+        it("rejects conflicting root topology after a restart", async () => {
+            const group = "root-mismatch-after-restart";
+            const reducer = new ShardedReducerDO(env.CounterReducerDO, {
+                shardGroupName: group,
+                numIngestShards: 2,
+                numRootShards: 1,
+                fanIn: 2,
+                flushIntervalMs: 50,
+            });
+
+            await reducer.send({ hashKey: "same", reductionKey: "k", payload: 1 });
+            await waitForValue(
+                () => reducer.get("k"),
+                (v) => v === 1,
+            );
+
+            const rootStub = stubByName(env.CounterReducerDO, `${group}-root-0`);
+            await rootStub.simulateRestart();
+            await expect(
+                (async () => {
+                    await rootStub.reduceMerge({
+                        topology: {
+                            shardGroupName: group,
+                            role: "root",
+                            shardId: 0,
+                            numIngestShards: 2,
+                            numRootShards: 2,
+                            fanIn: 2,
+                            flushIntervalMs: 50,
+                        },
+                        entries: [{ key: "late", delta: 1, durable: true }],
+                    });
+                })(),
+            ).rejects.toThrowError(/topology mismatch/);
         });
     });
 });

@@ -92,6 +92,10 @@ export class CounterReducerDO extends DurableObject<Env> implements ShardedReduc
         return count;
     }
 
+    async storagePendingValue(reductionKey: string): Promise<number | undefined> {
+        return this.ctx.storage.kv.get<{ v: number }>(`__du_reducer:p:${reductionKey}`)?.v;
+    }
+
     async configureFailures(opts: {
         failNextMerges?: number;
         failRetryable?: boolean;

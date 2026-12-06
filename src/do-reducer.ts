@@ -33,12 +33,11 @@
  * 5. `ShardedReducerDO.get()` reads the state from the root DO of the key.
  *
  * A direct send from every ingest DO to the root would give each root up to `N` RPC calls per flush interval
- * (`N = 100` and `100ms` is `1000` RPS). Instead, the deltas of each root travel through a static tree in which a
- * root receives from at most `fanIn` senders, and an ingest DO from at most `fanIn` senders per tree, see
- * `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`. The trees of different roots do not
- * overlap while `R <= floor(N / floor((N - 1) / fanIn))` (11 roots for `N = 100`, `fanIn = 10`), so then every DO
- * receives from at most `fanIn` senders. A delta reaches its root in about `log_fanIn(N)` hops, therefore reads lag
- * behind writes by about `hops * flushIntervalMs`.
+ * (`N = 100` and `100ms` is `1000` RPS). Instead, deltas travel through one static tree in which every DO receives
+ * from at most `fanIn` senders, even when writes for all roots are active. Entries for different roots share the
+ * same RPC when their paths overlap. See `computeShardedReducerNextHop()` in `internal/sharded-reducer-routing.ts`.
+ * A delta reaches its root in about `log_fanIn(N)` hops, therefore reads lag behind writes by about
+ * `hops * flushIntervalMs`.
  *
  * The tree adds no calls over a direct send: each busy ingest DO makes one call per next hop and runs one alarm per
  * flush interval either way. Durable Objects bill both as requests, so `flushIntervalMs` trades request cost for lag.
@@ -48,7 +47,9 @@
  *
  * ## Guarantees and requirements
  *
- * - The reducer operators must be associative and commutative, because deltas arrive in any order and grouping.
+ * - The reducer operators must be pure, associative, and commutative, because deltas arrive in any order and grouping.
+ *   They must not mutate their inputs. Applying `combine(a, b)` must give the same result as applying `a` and then
+ *   `b` (or `b` and then `a`).
  * - Delivery between hops is at-least-once. If an RPC call fails after the receiver applied the batch (for example
  *   a network error or a DO reset while it sends the response), the sender sends the batch again and the deltas are
  *   applied twice. Use idempotent operators (max, min, set union, ...) if duplicates are not acceptable.
@@ -64,11 +65,7 @@ import { ShardId, TryResult } from "./do-sharding";
 import { isErrorRetryable, stubByName } from "./do-utils";
 import { tryN, tryWhile } from "./retries";
 import { hash32 } from "./internal/xxhash";
-import {
-    computeShardedReducerMaxRootShards,
-    computeShardedReducerNextHop,
-    ShardedReducerDONextHop,
-} from "./internal/sharded-reducer-routing";
+import { computeShardedReducerNextHop, ShardedReducerDONextHop } from "./internal/sharded-reducer-routing";
 
 /**
  * The role of a Durable Object in a `ShardedReducerDO` group.
@@ -181,7 +178,8 @@ export type ShardedReducerDOMergeFn<T> = (a: T, b: T, reductionKey: string) => T
  */
 export interface ShardedReducerDOPeerBaseOptions {
     /**
-     * Maximum number of `reductionKey` entries in one `reduceMerge` RPC call.
+     * Maximum number of reduction keys in one `reduceMerge` RPC call. A key that has both durable and memory
+     * deltas uses two entries in the call.
      * Defaults to `500`.
      */
     maxKeysPerBatch?: number;
@@ -269,11 +267,7 @@ export interface ShardedReducerDOOptions {
 
     /**
      * Maximum number of Durable Objects that send to the same Durable Object in one flush interval (`fanIn >= 2`).
-     *
-     * A root always receives from at most `fanIn` senders. An ingest Durable Object does too while
-     * `numRootShards <= floor(N / floor((N - 1) / fanIn))` with `N = numIngestShards` (for example at most 11 roots
-     * for `N = 100` and `fanIn = 10`). With more roots, the trees of different roots overlap, and an ingest Durable
-     * Object can receive from up to `fanIn` senders for each of them. The constructor logs a warning in that case.
+     * Every Durable Object of the group receives from at most `fanIn` senders per flush interval.
      * Defaults to `10`.
      */
     fanIn?: number;
@@ -377,29 +371,6 @@ export interface ShardedReducerDOReadOptions {
 // Upper bound of the wait between two flushes of an ingest Durable Object while its deltas fail to reach the next hop.
 const MAX_FLUSH_BACKOFF_MS = 10_000;
 
-// Configurations already warned about, so that a client created on every request logs the warning only once.
-const warnedFanInConfigs = new Set<string>();
-
-function warnIfFanInExceeded({
-    shardGroupName,
-    numIngestShards,
-    numRootShards,
-    fanIn,
-}: Omit<ShardedReducerDOTopology, "role" | "shardId">): void {
-    const maxRootShards = computeShardedReducerMaxRootShards(numIngestShards, fanIn);
-    const config = `${shardGroupName}/${numIngestShards}/${numRootShards}/${fanIn}`;
-    if (numRootShards <= maxRootShards || warnedFanInConfigs.has(config)) {
-        return;
-    }
-    warnedFanInConfigs.add(config);
-    console.warn(
-        `ShardedReducerDO '${shardGroupName}': with numIngestShards=${numIngestShards} and fanIn=${fanIn}, ` +
-            `numRootShards=${numRootShards} is more than ${maxRootShards}, so some ingest Durable Objects can ` +
-            `receive from more than ${fanIn} senders per flush interval. For a new shard group, use at most ` +
-            `${maxRootShards} root shards, more ingest shards, or a larger fanIn.`,
-    );
-}
-
 function shardStubName(shardGroupName: string, role: ShardedReducerDORole, shardId: ShardId): string {
     return `${shardGroupName}-${role}-${shardId}`;
 }
@@ -441,7 +412,7 @@ interface FlushBatch<Delta> {
  * `ingest()`, `merge()`, `get()`, and `alarm()` of this helper.
  *
  * Storage layout, all keys under `storagePrefix`:
- * - `meta`: topology of an ingest Durable Object, so that `alarm()` can route its deltas after a restart.
+ * - `meta`: topology of the Durable Object, so that it can validate calls and `alarm()` can route deltas after a restart.
  * - `p:<reductionKey>`: on ingest Durable Objects, the durable deltas that the next hop has not acknowledged.
  * - `s:<reductionKey>`: on root Durable Objects, the reduced state.
  */
@@ -528,6 +499,10 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         this.#load(msg.topology);
 
+        // Schedule the flush before changing state. If scheduling fails, no write is accepted. Once a write is
+        // accepted, the alarm that will move it forward already exists.
+        await this.#scheduleFlush();
+
         // Compute all the new deltas before storage and memory change, so that an operator that throws leaves no
         // write of the call applied. Storage is written before memory, so that a failed write leaves no change.
         const pending = msg.durability === "memory" ? this.#memoryPending : this.#durablePending;
@@ -552,7 +527,6 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         for (const [key, delta] of updates) {
             pending.set(key, delta);
         }
-        await this.#scheduleFlush();
     }
 
     /**
@@ -577,6 +551,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             return;
         }
 
+        // Schedule the flush before changing state, for the same reason as in `ingest()`.
+        await this.#scheduleFlush();
+
         // Compute all the new deltas and persist them before memory changes. If an operator or the storage write
         // throws, the sender gets the error and sends the batch again, and no delta of the batch is applied twice.
         const durableUpdates = new Map<string, Delta>();
@@ -585,7 +562,8 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             const [updates, pending] = durable
                 ? [durableUpdates, this.#durablePending]
                 : [memoryUpdates, this.#memoryPending];
-            updates.set(key, this.#combine(key, updates.get(key) ?? pending.get(key), delta)!);
+            const current = updates.has(key) ? updates.get(key) : pending.get(key);
+            updates.set(key, this.#combine(key, current, delta)!);
         }
         if (durableUpdates.size > 0) {
             this.#ctx.storage.transactionSync(() => {
@@ -600,7 +578,6 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         for (const [key, pending] of memoryUpdates) {
             this.#memoryPending.set(key, pending);
         }
-        await this.#scheduleFlush();
     }
 
     /**
@@ -638,24 +615,17 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         this.#durableInflight.clear();
 
-        // Group the pending deltas by next hop, and take the deltas of this flush out of pending before the first
-        // `await`. Writes that arrive while the RPC calls below are in flight start new pending deltas, and the next
-        // alarm sends them.
-        // The next hop depends only on the root of the key, so it is computed once per root. Different roots can
-        // share the same next hop, and their keys go into the same batches.
+        // Drain all pending deltas before the first `await`. Writes that arrive while the RPC calls below are in
+        // flight start new pending deltas, and the next alarm sends them.
+        // The next hop is the same for all keys unless this Durable Object sends directly to the roots. Cache it
+        // once per root. Different roots can share the same next hop, and their keys go into the same batches.
         const groupsByRoot: Array<FlushBatch<Delta> | undefined> = new Array(topology.numRootShards);
         const groupsByHop = new Map<string, FlushBatch<Delta>>();
         const addItem = (key: string, durable: Delta | undefined, memory: Delta | undefined): void => {
             const rootShardId = hashKeyToShard(key, topology.numRootShards);
             let group = groupsByRoot[rootShardId];
             if (!group) {
-                const hop = computeShardedReducerNextHop(
-                    topology.shardId,
-                    rootShardId,
-                    topology.numIngestShards,
-                    topology.numRootShards,
-                    topology.fanIn,
-                );
+                const hop = computeShardedReducerNextHop(topology.shardId, rootShardId, topology.fanIn);
                 const hopName = shardStubName(topology.shardGroupName, hop.role, hop.shardId);
                 group = groupsByHop.get(hopName) ?? { hop, items: [] };
                 groupsByHop.set(hopName, group);
@@ -762,24 +732,42 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     // stay in `#durableInflight` and storage, and the next alarm sends them again (at-least-once delivery).
     async #sendBatch(topology: ShardedReducerDOTopology, { hop, items }: FlushBatch<Delta>): Promise<boolean> {
         try {
-            const target = stubByName(
-                this.#doNamespace,
-                shardStubName(topology.shardGroupName, hop.role, hop.shardId),
-                { locationHint: this.#shardLocationHintFn?.(hop.role, hop.shardId) },
-            ) as unknown as ShardedReducerDOTarget<Input, Delta, State>;
             const msg: ShardedReducerDOMergeMessage<Delta> = {
                 topology: { ...topology, role: hop.role, shardId: hop.shardId },
-                entries: items.map(({ key, durable, memory }) => ({
-                    key,
-                    delta: this.#combine(key, durable, memory)!,
-                    durable: durable !== undefined,
-                })),
+                entries: items.flatMap(({ key, durable, memory }) => {
+                    if (hop.role === "root") {
+                        // Root state is always persisted, so the two parts can travel as one delta on the last hop.
+                        return [{ key, delta: this.#combine(key, durable, memory)!, durable: durable !== undefined }];
+                    }
+                    // Keep the durability of the original writes. Combining the two parts here would persist the
+                    // memory part at the next hop even though memory durability must not write to storage.
+                    const entries: Array<ShardedReducerDOMergeEntry<Delta>> = [];
+                    if (durable !== undefined) {
+                        entries.push({ key, delta: durable, durable: true });
+                    }
+                    if (memory !== undefined) {
+                        entries.push({ key, delta: memory, durable: false });
+                    }
+                    return entries;
+                }),
             };
-            await tryN(this.#maxFlushAttempts, () => target.reduceMerge(msg), {
-                isRetryable: isErrorRetryable,
-                baseDelayMs: 25,
-                maxDelayMs: 250,
-            });
+            await tryN(
+                this.#maxFlushAttempts,
+                () => {
+                    // Durable Object stubs can be poisoned by an error. Use a fresh stub for every attempt.
+                    const target = stubByName(
+                        this.#doNamespace,
+                        shardStubName(topology.shardGroupName, hop.role, hop.shardId),
+                        { locationHint: this.#shardLocationHintFn?.(hop.role, hop.shardId) },
+                    ) as unknown as ShardedReducerDOTarget<Input, Delta, State>;
+                    return target.reduceMerge(msg);
+                },
+                {
+                    isRetryable: isErrorRetryable,
+                    baseDelayMs: 25,
+                    maxDelayMs: 250,
+                },
+            );
         } catch (err) {
             console.error({
                 message: "ShardedReducerDOPeer: batch not delivered, retrying on the next alarm",
@@ -843,10 +831,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 validateTopologyMatch(this.#topology, incoming);
             }
             if (!this.#topology || this.#topology.flushIntervalMs !== incoming.flushIntervalMs) {
-                this.#topology = { ...incoming };
-                if (incoming.role === "ingest") {
-                    this.#ctx.storage.kv.put<ShardedReducerDOTopology>(this.#metaKey(), this.#topology);
-                }
+                const topology = { ...incoming };
+                this.#ctx.storage.kv.put<ShardedReducerDOTopology>(this.#metaKey(), topology);
+                this.#topology = topology;
             }
         }
         return this.#topology;
@@ -990,7 +977,6 @@ export class ShardedReducerDO<
         this.#doNamespace = doNamespace;
         this.#shardLocationHintFn = options.shardLocationHintFn;
         this.#topology = { shardGroupName, numIngestShards, numRootShards, fanIn, flushIntervalMs };
-        warnIfFanInExceeded(this.#topology);
     }
 
     /**
@@ -1167,10 +1153,13 @@ export class ShardedReducerDO<
         shouldRetry: ((error: unknown, attempt: number, shard: ShardId) => boolean) | undefined,
         fn: (target: ShardedReducerDOTarget<Input, unknown, State>) => Promise<R>,
     ): Promise<TryResult<R>> {
-        const target = this.#stub(role, shard) as unknown as ShardedReducerDOTarget<Input, unknown, State>;
         try {
             const result = await tryWhile(
-                () => fn(target),
+                () => {
+                    // Durable Object stubs can be poisoned by an error. Use a fresh stub for every attempt.
+                    const target = this.#stub(role, shard) as unknown as ShardedReducerDOTarget<Input, unknown, State>;
+                    return fn(target);
+                },
                 (err, attempt) => !!shouldRetry?.(err, attempt, shard),
             );
             return { ok: true, shard, result };

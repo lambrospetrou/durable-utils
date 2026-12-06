@@ -219,7 +219,7 @@ describe("shardGroupName", async () => {
 A shard group uses `R + N` Durable Objects:
 
 -   `N` (`numIngestShards`) ingest Durable Objects receive the writes, spread by hashing `hashKey`.
--   Each ingest Durable Object folds the writes into one delta per `reductionKey` for `flushIntervalMs`, then forwards its deltas towards the root of each key on a Durable Object alarm. Each root has a static tree over the ingest Durable Objects, in which a root receives from at most `fanIn` senders per flush interval, and intermediate hops merge the deltas further.
+-   Each ingest Durable Object folds the writes into one delta per `reductionKey` for `flushIntervalMs`, then forwards its deltas towards the root of each key on a Durable Object alarm. Deltas travel through one static tree shared by all roots. No Durable Object receives from more than `fanIn` senders per flush interval, even when writes for all roots are active, and entries for different roots share the same RPC when their paths overlap. Intermediate hops merge them further.
 -   `R` (`numRootShards`) root Durable Objects store the reduced value of each `reductionKey` (`hash(reductionKey) % R`). They never receive raw writes, and a read is a single call to one of them.
 
 Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `log_fanIn(N)` (2 hops for `N = 100`, `fanIn = 10`).
@@ -227,13 +227,12 @@ Reads lag behind writes by about `hops * flushIntervalMs`, with `hops` about `lo
 Sizing:
 
 -   Pick `N` so that each ingest Durable Object stays well below the [soft limit of about 1,000 requests per second](https://developers.cloudflare.com/durable-objects/platform/limits/) of a Durable Object, for example `N = 100` for 50,000 writes per second.
--   Keep `numRootShards <= floor(N / floor((N - 1) / fanIn))`, which is 11 for `N = 100` and `fanIn = 10`. Then no Durable Object receives from more than `fanIn` senders per flush interval. With more roots, the trees of the roots overlap and some ingest Durable Objects receive from more senders, and the `ShardedReducerDO` constructor logs a warning.
 -   `flushIntervalMs` (default `100`) trades cost for lag. Every busy ingest Durable Object runs one alarm and makes one call per next hop in each interval, and Durable Objects bill both as requests. For one hot key with `N = 100`, that is 200 requests per interval: 2,000 per second at `100` ms, 200 per second at `1000` ms.
 -   For keys with less than a few hundred writes per second, a single Durable Object per key is simpler and cheaper: a lone write takes up to `1 + hops` calls here.
 
 > [!IMPORTANT]
 >
-> -   The reducer operators must be associative and commutative, and must not change their arguments (return new values).
+> -   The reducer operators must be pure, associative, and commutative. They must not mutate their inputs. Applying `combine(a, b)` must give the same result as applying `a` and then `b` (or `b` and then `a`).
 > -   Delivery between Durable Objects is at-least-once. A failure after the receiver applied a batch makes the sender send it again, which applies it twice. Use idempotent operators (max, min, set union) if duplicates are not acceptable.
 > -   A sender keeps the deltas that a hop failed to receive and retries them with exponential backoff (up to 10 seconds between attempts).
 > -   `durability: "storage"` (default) persists each write until the next hop acknowledges it. `durability: "memory"` keeps writes only in memory until they reach their root.

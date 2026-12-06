@@ -210,6 +210,25 @@ describe("retries", async () => {
             expect(attempts5).toEqual(1);
         });
 
+        it("tryN does not retry when isRetryable returns a falsey value", async () => {
+            let attempts = 0;
+            await expect(
+                tryN(
+                    3,
+                    async () => {
+                        attempts++;
+                        throw new Error("do-not-retry");
+                    },
+                    {
+                        baseDelayMs: 1,
+                        maxDelayMs: 10,
+                        isRetryable: () => undefined as unknown as boolean,
+                    },
+                ),
+            ).rejects.toThrow("do-not-retry");
+            expect(attempts).toEqual(1);
+        });
+
         it("tryN - DEPRECATED", async () => {
             // Custom options.
             let attempts = 0;
