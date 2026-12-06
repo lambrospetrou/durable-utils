@@ -156,7 +156,8 @@ export async function tryN<T>(
     return await tryWhile(
         fn,
         (err: unknown, nextAttempt: number) => {
-            return nextAttempt <= n && (options.isRetryable?.(err, nextAttempt) ?? true);
+            const retryable = options.isRetryable ? options.isRetryable(err, nextAttempt) : true;
+            return nextAttempt <= n && Boolean(retryable);
         },
         options,
     );
