@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.9 (2026-12-25)
 
 -   Added `ElasticShardedDO` and `ElasticShard`, a group of Durable Objects that grows and shrinks with its traffic. It uses a rate limiting binding, so that requests are not sent to an overloaded Durable Object. Import them from `durable-utils/elastic-sharded-do`.
 -   Added `durable-utils/platform`, with one `Platform` interface and one `defaultPlatform` for all the utilities. Each utility accepts only the functions that it uses. `Platform` of `durable-utils/retries` still works and has the same functions, but it is deprecated.
