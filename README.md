@@ -391,25 +391,6 @@ The retry delay is calculated using the "Full Jitter" approach, which helps prev
 
 Each retry attempt uses a random delay equal to `random_between(0, min(2^attempt * baseDelayMs, maxDelayMs))`.
 
-### Custom platform
-
-The retry utilities get randomness and time from a `Platform` object. The default is `defaultPlatform`, which uses `Math.random()` and `setTimeout()`. Give a custom `platform` to control these, for example to make tests deterministic.
-
-```typescript
-import { tryN, type Platform } from "durable-utils/retries";
-
-const platform: Platform = {
-    // Must return a number in the range [0, 1).
-    random: () => 0.5,
-    // Should stop early and reject with `options.signal.reason` when the signal aborts.
-    wait: async (_ms, _options) => {},
-};
-
-await tryN(3, async (_attempt) => fetch(url), { platform });
-```
-
-`jitterBackoff(attempt, baseDelayMs, maxDelayMs, platform)` also accepts an optional object with a `random()` function.
-
 ### Cancellation
 
 Give an `AbortSignal` as `signal` to stop the retries. When the signal aborts, no new attempt starts, the wait between attempts stops early, and the function rejects with `signal.reason`. An attempt that is in progress is not stopped, so use the same signal inside `fn` if necessary.
@@ -424,3 +405,36 @@ await tryN(5, async (_attempt) => fetch(url, { signal }), { signal });
 ```
 
 You can also use `AbortSignal.timeout(ms)` to stop the retries after a total time.
+
+## Custom platform
+
+The utilities get time and randomness from a `Platform` object. The default is `defaultPlatform`, which uses `Date.now()`, `Math.random()`, and `setTimeout()`. Give a custom `platform` to control these, for example to make tests deterministic.
+
+One platform works with all the utilities:
+
+```typescript
+import { defaultPlatform, type Platform } from "durable-utils/platform";
+import { tryN } from "durable-utils/retries";
+
+const platform: Platform = {
+    // Keeps this object valid when a later version adds a function to `Platform`.
+    ...defaultPlatform,
+    // The current time in milliseconds.
+    now: () => 1_750_000_000_000,
+    // Must return a number in the range [0, 1).
+    random: () => 0.5,
+    // Should stop early and reject with `options.signal.reason` when the signal aborts.
+    wait: async (_ms, _options) => {},
+};
+
+await tryN(3, async (_attempt) => fetch(url), { platform });
+```
+
+Each utility accepts only the functions that it uses, so a smaller object is also valid:
+
+| Utility            | Functions        |
+| ------------------ | ---------------- |
+| `tryN`, `tryWhile` | `random`, `wait` |
+| `jitterBackoff`    | `random`         |
+| `ElasticShardedDO` | `now`, `random`  |
+| `ElasticShard`     | `now`            |

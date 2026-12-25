@@ -27,6 +27,11 @@
             "import": "./sql-migrations.esm.js",
             "require": "./sql-migrations.js"
         },
+        "./platform": {
+            "types": "./platform.d.ts",
+            "import": "./platform.esm.js",
+            "require": "./platform.js"
+        },
         "./retries": {
             "types": "./retries.d.ts",
             "import": "./retries.esm.js",

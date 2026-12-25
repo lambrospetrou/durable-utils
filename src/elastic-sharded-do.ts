@@ -1,5 +1,6 @@
 import type { ShardId, TryOneOptions, TryResult } from "./do-sharding.js";
 import { stubByName } from "./do-utils";
+import { defaultPlatform, type Platform } from "./platform.js";
 
 /**
  * The answer of a shard. Return it unchanged from the RPC method of the Durable Object.
@@ -8,28 +9,9 @@ import { stubByName } from "./do-utils";
 export type ElasticReply<R> = { ok: true; value: R } | { ok: false };
 
 /**
- * Provides the time and the randomness that `ElasticShard` and `ElasticShardedDO` use.
- * Give a custom implementation to control these, for example to make tests deterministic.
+ * The functions of the shared `Platform` that `ElasticShardedDO` uses. `ElasticShard` uses only `now()`.
  */
-export interface ElasticPlatform {
-    /**
-     * @returns The current time in milliseconds, with the same contract as `Date.now()`.
-     */
-    now(): number;
-
-    /**
-     * @returns A number in the range [0, 1), with the same contract as `Math.random()`.
-     */
-    random(): number;
-}
-
-/**
- * The default `ElasticPlatform` that uses `Date.now()` and `Math.random()`.
- */
-export const defaultElasticPlatform: ElasticPlatform = {
-    now: () => Date.now(),
-    random: () => Math.random(),
-};
+export type ElasticPlatform = Pick<Platform, "now" | "random">;
 
 ///////////////////////////////////////////////////////////////////////////////
 // The Durable Object side.
@@ -58,7 +40,7 @@ export interface ElasticShardOptions {
     maxRps: number;
 
     /**
-     * The source of time. Defaults to `defaultElasticPlatform`.
+     * The source of time. Defaults to `defaultPlatform`.
      */
     platform?: Pick<ElasticPlatform, "now">;
 }
@@ -76,7 +58,7 @@ export class ElasticShard {
     #second = 0;
     #requests = 0;
 
-    constructor({ maxRps, platform = defaultElasticPlatform }: ElasticShardOptions) {
+    constructor({ maxRps, platform = defaultPlatform }: ElasticShardOptions) {
         assertPositiveInteger("maxRps", maxRps);
         this.#maxRps = maxRps;
         this.#platform = platform;
@@ -207,7 +189,7 @@ export interface ElasticShardedDOOptions {
     shardGetOptionsFn?: (shard: ShardId) => DurableObjectNamespaceGetDurableObjectOptions | undefined;
 
     /**
-     * The sources of time and randomness. Defaults to `defaultElasticPlatform`.
+     * The sources of time and randomness. Defaults to `defaultPlatform`.
      */
     platform?: ElasticPlatform;
 }
@@ -322,7 +304,7 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
         this.#maxAttempts = maxAttempts;
         this.#idempotent = options.idempotent ?? true;
         this.#shardGetOptionsFn = options.shardGetOptionsFn;
-        this.#platform = options.platform ?? defaultElasticPlatform;
+        this.#platform = options.platform ?? defaultPlatform;
         this.#binding = rateLimit.binding;
         // The `limit` of the binding is fixed. With this `delta`, a key is used up after `maxRpsPerShard` requests.
         // It is at least 1, because the `limit` is not below `maxRpsPerShard`.

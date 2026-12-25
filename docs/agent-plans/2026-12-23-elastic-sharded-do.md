@@ -183,10 +183,8 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
 
 export type ElasticDoer<T, R> = (stub: DurableObjectStub<T>, shard: ShardId) => Promise<ElasticReply<R>>;
 
-export interface ElasticPlatform {
-    now(): number;
-    random(): number;
-}
+/** The functions of the shared `Platform` that `ElasticShardedDO` uses. */
+export type ElasticPlatform = Pick<Platform, "now" | "random">;
 
 /** The only type that crosses the RPC. With `ok: false`, the shard did not apply the request. */
 export type ElasticReply<R> = { ok: true; value: R } | { ok: false };
@@ -206,8 +204,9 @@ export class ElasticOverloadedError extends Error {}
 `TryOneOptions`, `TryResult`, and `ShardId` come from `do-sharding.ts`. A growth sets the width to
 `min(2 × width, maxShards)`, so the group can use exactly `maxShards` shards.
 
-The jurisdiction is not an option of `get()`, so it is an option of its own. `ElasticPlatform` is not the `Platform` of
-the retry utilities, because a new required method there breaks the applications that implement it.
+The jurisdiction is not an option of `get()`, so it is an option of its own. `Platform` is the interface of
+`durable-utils/platform`, which all the utilities share. Each utility accepts only the functions that it uses, so a new
+function in `Platform` does not break the applications that give a smaller object.
 
 The constructor must reject a number that is not a positive integer, a `maxShards` below `minShards`, a `limit` below
 `maxRpsPerShard`, and a missing binding.

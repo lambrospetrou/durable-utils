@@ -9,6 +9,7 @@ const sharedConfig = {
         "src/sql-migrations.ts",
         "src/do-sharding.ts",
         "src/do-utils.ts",
+        "src/platform.ts",
         "src/retries.ts",
         "src/experimental/region-placer.ts",
         "src/elastic-sharded-do.ts",
