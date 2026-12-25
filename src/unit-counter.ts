@@ -1,7 +1,7 @@
 import type { Platform } from "./platform.js";
 import type { WorkResult } from "./work-budget.js";
 
-// This module is internal. `ElasticShardedDO` and `WorkBudget` share it, and the package does not export it.
+// This module is internal. `ElasticShardedDO`, `RateLimiter`, and `WorkBudget` share it, and the package does not export it.
 
 /**
  * The rate limiting binding that counts the units of work.
@@ -21,7 +21,7 @@ export interface RateLimitBindingOptions {
 }
 
 /**
- * Counts the units that the callers of one Cloudflare location send to each Durable Object, with a rate limiting binding.
+ * Counts the units that the callers of one Cloudflare location use for each target, with a rate limiting binding.
  */
 export class UnitCounter {
     #binding: RateLimit;
@@ -30,7 +30,7 @@ export class UnitCounter {
     #platform: Pick<Platform, "now">;
 
     /**
-     * @param maxUnits The units for one Durable Object in one second.
+     * @param maxUnits The units for one target in one second.
      * @param maxUnitsName The name of the option that has `maxUnits`, for the error messages.
      */
     constructor(
@@ -77,7 +77,7 @@ export class UnitCounter {
     async settle(target: string, result: WorkResult<unknown>): Promise<void> {
         if (result?.ok !== true && result?.ok !== false) {
             throw new TypeError(
-                "Invalid result, the Durable Object must return the result of WorkBudget.run() or ElasticShard.run()",
+                "Invalid result, must be a WorkResult, such as the result of WorkBudget.run() or ElasticShard.run()",
             );
         }
         if (result.cost > 1) {

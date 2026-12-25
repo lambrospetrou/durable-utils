@@ -4,10 +4,11 @@
 
 This version has a new API for `ElasticShardedDO`. The API of 0.3.9 still works, but it is deprecated, except for one option that has a new name.
 
--   Added `durable-utils/rate-limit`, the import path for the utilities that limit the work of Durable Objects: `WorkBudget` and its types. The `durable-utils` root import has it as `RateLimiting`.
+-   Added `durable-utils/rate-limit`, the import path for the utilities that limit the work of Durable Objects and other services: `WorkBudget`, `RateLimiter`, and their types. The `durable-utils` root import has it as `RateLimiting`.
 -   Added `ElasticShardedDO` to `durable-utils/do-sharding`, next to `StaticShardedDO`.
 -   Added request costs. A handler gives the cost of a request with `work.charge(units)`, and an expensive request uses more of the rate of a Durable Object. A request costs at least 1 unit, which is the default. The caller gets the cost with the result.
--   Added `WorkBudget` and `WorkResult`, which the Durable Objects of `ElasticShardedDO` use. It replaces `ElasticShard`.
+-   Added `RateLimiter`, which limits the rate of the requests for each key by their cost. A key can be a Durable Object, a tenant, or another service.
+-   Added `WorkBudget` and `WorkResult`, which the Durable Objects of `ElasticShardedDO` and `RateLimiter` use. It replaces `ElasticShard`.
 -   Added `call()` to `ElasticShardedDO`. It replaces `one()` and `tryOne()`. A rejected request is a value and not an error: it returns `{ ok: true, value, cost, shard, attempts }` or `{ ok: false, rejectedBy, reason?, cost, shard, attempts }`, and it throws all the other errors.
 -   **Breaking:** renamed the `maxRpsPerShard` option of `ElasticShardedDO` to `maxUnitsPerSecondPerShard`. The meaning is the same. Only the code that creates the group must change.
 -   Deprecated `durable-utils/elastic-sharded-do` and the names in the table below. The deprecated names are only in this old path.

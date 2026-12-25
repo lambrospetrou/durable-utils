@@ -10,6 +10,7 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 -   [SQLite Schema migrations](#sqlite-schema-migrations)
 -   [StaticShardedDO](#staticshardeddo)
 -   [ElasticShardedDO](#elasticshardeddo)
+-   [RateLimiter](#ratelimiter)
 -   [Durable Objects Utilities](#durable-objects-utilities)
 -   [Retry Utilities](#retry-utilities)
 
@@ -213,7 +214,7 @@ describe("shardGroupName", async () => {
 
 `ElasticShardedDO` spreads load over a group of Durable Objects that grows and shrinks with its traffic.
 Use it when **any** Durable Object of the group can take **any** request, for example for ingest buffers, batchers, or gateways to another service.
-When a key must always reach the same Durable Object, use [`StaticShardedDO`](#staticshardeddo).
+When a key must always reach the same Durable Object, use [`StaticShardedDO`](#staticshardeddo). To limit the rate of specific Durable Objects or other services, use [`RateLimiter`](#ratelimiter).
 
 It needs a [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), which counts the units of work of each shard. There is no coordinator, no configuration store, and no storage.
 
@@ -340,6 +341,77 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 -   **An `.overloaded` error that leaves your handler counts as an overload of this shard.** The group grows, and sends the request to another shard, unless `idempotent` is `false`. `WorkBudget` does not change the errors of the handler, and an error of another Durable Object that the handler calls can have this property. When only the other object is overloaded, more shards do not help, so catch the error and throw a new one: `throw new Error("The other object is busy", { cause: error })`.
 -   **The API of version 0.3.9 still works, but it is deprecated:** `one()`, `tryOne()`, `ElasticShard`, and the types and errors of these. Import them, and the `ElasticShardedDO` that you use with them, from `durable-utils/elastic-sharded-do`. Only the `maxRpsPerShard` option has a new name, `maxUnitsPerSecondPerShard`. The two APIs work together, so you can change the callers and the Durable Objects one at a time. With TypeScript, change the type of the RPC method first, because `call()` does not accept `ElasticReply`. The changelog has the new name of each one.
 -   **To use an existing Durable Object class**, add a new RPC method that wraps the old one, and deploy it before the first caller. The other callers of the old method do not change.
+
+## RateLimiter
+
+`RateLimiter` limits the rate of the requests for each key, by their cost. A key can be a Durable Object, a tenant, or another service that your Worker calls.
+When any Durable Object of a group can take the request, use [`ElasticShardedDO`](#elasticshardeddo).
+
+It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`.
+
+### Limit a Durable Object
+
+The Durable Object uses the same `WorkBudget` as the shards of a group, also with [different costs](#requests-with-different-costs):
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { WorkBudget, type WorkResult } from "durable-utils/rate-limit";
+
+export class TenantDO extends DurableObject<Env> {
+    #budget = new WorkBudget({ maxUnitsPerSecond: 400 });
+
+    async search(query: string): Promise<WorkResult<Row[]>> {
+        return this.#budget.run((work) => {
+            const cursor = this.ctx.storage.sql.exec<Row>("SELECT * FROM events WHERE name = ?", query);
+            const rows = cursor.toArray();
+            work.charge(cursor.rowsRead / 100);
+            return rows;
+        });
+    }
+}
+```
+
+Create one limiter in your Worker. For each request, give it a key, and a function that sends the request:
+
+```ts
+import { RateLimiter } from "durable-utils/rate-limit";
+
+const limiter = new RateLimiter({
+    maxUnitsPerSecond: 400,
+    rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+});
+
+const tenant = env.TENANT_DO.getByName(tenantId);
+const result = await limiter.call(`tenant:${tenantId}`, () => tenant.search(query));
+if (!result.ok) {
+    console.log(result.rejectedBy);
+    return new Response("Too many requests", { status: 429 });
+}
+console.log(result.value, result.cost);
+```
+
+### Limit another service
+
+The function can call anything, such as a service binding or an external API. It returns its own result, with the cost that the service reports:
+
+```ts
+const result = await limiter.call("search-api", async () => {
+    const { rows, tokens } = await env.SEARCH_SERVICE.search(query);
+    return { ok: true, value: rows, cost: tokens };
+});
+```
+
+Here only the binding limits the rate, so the limit is approximate, and each Cloudflare location counts separately. `WorkBudget` counts in memory. So it is exact in a Durable Object, but in a Worker each isolate has its own count.
+
+### Rules
+
+-   **The results and the errors are the same as for a group**, without `shard` and `attempts`. See [Results and errors](#results-and-errors).
+-   **The limiter sends a request one time at most.** It never waits, and it never retries. It throws all errors unchanged.
+-   **Each key has its own limit**, so one limiter can serve all your tenants. All the limiters that use the same `namespace_id` share the count of a key, also when they have a different `maxUnitsPerSecond`. So use a prefix for each kind of key, such as `tenant:` above. For a Durable Object, `stub.id.toString()` is always unique.
+-   **To give one target independent limits**, use more than one key, for example `read:${tenantId}` and `write:${tenantId}`.
+-   **The function must send one request.** Only the result that it returns has a cost.
+-   **Do not use a stub again after an error.** [Many errors break a stub](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/), and its later requests then fail.
+-   **Start with the same `maxUnitsPerSecond` in the limiter and in `WorkBudget`.** Cloudflare locations do not share the counts of the binding, so use a smaller number in the limiter when the requests for one key come from many locations. `WorkBudget` counts all of them.
 
 ## Durable Objects Utilities
 
@@ -481,3 +553,4 @@ Each utility accepts only the functions that it uses, so a smaller object is als
 | `jitterBackoff`    | `random`         |
 | `ElasticShardedDO` | `now`, `random`  |
 | `WorkBudget`       | `now`            |
+| `RateLimiter`      | `now`            |
