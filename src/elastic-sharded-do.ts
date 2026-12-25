@@ -1,109 +1,25 @@
 import type { ShardId, TryOneOptions, TryResult } from "./do-sharding.js";
 import { stubByName } from "./do-utils";
+import { type ElasticDoer, ElasticOverloadedError } from "./elastic-deprecated.js";
 import { defaultPlatform, type Platform } from "./platform.js";
+import { assertPositiveInteger, currentSecond, type RateLimitBindingOptions, UnitCounter } from "./unit-counter.js";
+import type { WorkResult } from "./work-budget.js";
+
+// The package exports this file as `durable-utils/elastic-sharded-do`, only for code that uses the names of version 0.3.9.
+// New code imports `ElasticShardedDO` from `durable-utils/do-sharding`.
+export {
+    type ElasticDoer,
+    ElasticOverloadedError,
+    ElasticRefusal,
+    type ElasticReply,
+    ElasticShard,
+    type ElasticShardOptions,
+} from "./elastic-deprecated.js";
 
 /**
- * The answer of a shard. Return it unchanged from the RPC method of the Durable Object.
- * With `ok: false`, the shard is overloaded, and it did not apply the request.
- */
-export type ElasticReply<R> = { ok: true; value: R } | { ok: false };
-
-/**
- * The functions of the shared `Platform` that `ElasticShardedDO` uses. `ElasticShard` uses only `now()`.
+ * The functions of the shared `Platform` that `ElasticShardedDO` uses.
  */
 export type ElasticPlatform = Pick<Platform, "now" | "random">;
-
-///////////////////////////////////////////////////////////////////////////////
-// The Durable Object side.
-
-/**
- * A handler throws this error to refuse a request after it started, for example because too much work waits already.
- * The handler must not have changed anything, because the caller sends the request to another shard.
- */
-export class ElasticRefusal extends Error {
-    name = "ElasticRefusal";
-}
-
-export interface ElasticShardOptions {
-    /**
-     * The largest number of requests that this Durable Object runs in one second. It refuses the others.
-     * Set it to what the handler can take. This limit is exact, wherever the requests come from.
-     *
-     * Start with the same number for `maxRpsPerShard` of the callers. When the requests come from many Cloudflare
-     * locations, a smaller `maxRpsPerShard` is better, because each location counts its own requests only. The callers
-     * then find a full shard earlier, and this shard refuses fewer requests. For example, for a handler that can take 400
-     * requests per second:
-     *
-     * - Callers in one location: `maxRps: 400` here, and `maxRpsPerShard: 400`.
-     * - Callers in two locations with similar traffic: `maxRps: 400` here, and `maxRpsPerShard: 200`.
-     */
-    maxRps: number;
-
-    /**
-     * The source of time. Defaults to `defaultPlatform`.
-     */
-    platform?: Pick<ElasticPlatform, "now">;
-}
-
-/**
- * Protects one Durable Object of an `ElasticShardedDO` group.
- * Create one instance for each Durable Object instance. It keeps one counter in memory, and it uses no storage.
- *
- * **Gotcha: `run()` removes the `.overloaded` property from each error that your handler throws**, also when your own
- * code set it. To send the request to another shard, throw `ElasticRefusal`. See `run()` for the details.
- */
-export class ElasticShard {
-    #maxRps: number;
-    #platform: Pick<ElasticPlatform, "now">;
-    #second = 0;
-    #requests = 0;
-
-    constructor({ maxRps, platform = defaultPlatform }: ElasticShardOptions) {
-        assertPositiveInteger("maxRps", maxRps);
-        this.#maxRps = maxRps;
-        this.#platform = platform;
-    }
-
-    /**
-     * Runs the handler, or refuses the request when this second of the clock already had `maxRps` requests.
-     *
-     * **Gotcha: do not use `.overloaded` on the errors of your handler.** `run()` deletes this property from the error, and
-     * then throws the same error again. The caller of an `ElasticShardedDO` group reads `.overloaded` as "this shard is
-     * overloaded, send the request to another one". But an error that comes out of the handler usually has the property
-     * because another Durable Object that the handler called is overloaded, and the handler can have changed data already.
-     *
-     * - To refuse the request, so that it goes to another shard, throw `ElasticRefusal` before you change anything.
-     * - To tell the caller about an overload of something else, use another property, or return it in the value.
-     *
-     * All the other properties of the error stay. The runtime decides which of them the caller gets over RPC.
-     * @param handler The work of the request. It starts before `run()` yields.
-     * @returns The reply to return to the caller.
-     */
-    async run<R>(handler: () => R | Promise<R>): Promise<ElasticReply<R>> {
-        const second = currentSecond(this.#platform);
-        if (second !== this.#second) {
-            this.#second = second;
-            this.#requests = 0;
-        }
-        if (this.#requests >= this.#maxRps) {
-            return { ok: false };
-        }
-        this.#requests++;
-        try {
-            return { ok: true, value: await handler() };
-        } catch (error) {
-            if (error instanceof ElasticRefusal) {
-                return { ok: false };
-            }
-            // The error can come from another Durable Object. It must not tell the caller that this shard is overloaded.
-            delete (error as { overloaded?: boolean } | undefined)?.overloaded;
-            throw error;
-        }
-    }
-}
-
-///////////////////////////////////////////////////////////////////////////////
-// The caller side.
 
 export interface ElasticShardedDOOptions {
     /**
@@ -113,40 +29,29 @@ export interface ElasticShardedDOOptions {
     shardGroupName: string;
 
     /**
-     * The requests per second that the callers of one Cloudflare location send to one shard, before they use another shard.
-     * The group grows when its shards reach this rate.
+     * The units of work per second that the callers of one Cloudflare location send to one shard, before they use another
+     * shard. The group grows when its shards reach this rate. A request costs 1 unit, unless the handler calls
+     * `work.charge()`. So without costs, this is a number of requests per second.
      *
-     * Start with the same number as `maxRps` of `ElasticShard`. The locations do not share their counts, so use a smaller
-     * number when the requests come from many locations. For example, for shards with `maxRps: 400`:
+     * Start with the same number as `maxUnitsPerSecond` of `WorkBudget`. The locations do not share their counts, so use a
+     * smaller number when the requests come from many locations. For example, for shards with `maxUnitsPerSecond: 400`:
      *
      * - Callers in one location: use 400.
-     * - Callers in two locations with similar traffic: use 200. With 400, each location sends up to 400 requests per second
-     *   to the same shard, which refuses about half of them. Each refusal costs a request to a Durable Object.
+     * - Callers in two locations with similar traffic: use 200. With 400, each location sends up to 400 units per second to
+     *   the same shard, which rejects about half of them. Each rejection costs a request to a Durable Object.
      *
      * The best number depends on where your traffic comes from. A smaller number uses more shards. A number that is too
-     * large cannot overload a shard, because `ElasticShard` has the exact limit.
+     * large cannot overload a shard, because `WorkBudget` has its own limit.
      */
-    maxRpsPerShard: number;
+    maxUnitsPerSecondPerShard: number;
 
     /**
-     * The rate limiting binding that counts the requests of each shard. One binding can serve any number of groups.
+     * The rate limiting binding that counts the units of each shard. One binding can serve any number of groups.
      * All the Workers that call a group must use a binding with the same `namespace_id`.
      *
      * See https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/.
      */
-    rateLimit: {
-        binding: RateLimit;
-
-        /**
-         * The same value as `simple.limit` in the Wrangler configuration of the binding. Use 50,000.
-         * The library cannot read that configuration, so it cannot find a difference.
-         *
-         * This is not the request rate of a shard. It is the number of units that the binding allows for one key in its
-         * `period`. The library uses a new key for each second, and it converts `maxRpsPerShard` to units. So the `period`
-         * can be 10 or 60.
-         */
-        limit: number;
-    };
+    rateLimit: RateLimitBindingOptions;
 
     /**
      * The smallest number of shards that the callers use. Defaults to 1.
@@ -160,7 +65,7 @@ export interface ElasticShardedDOOptions {
 
     /**
      * The largest number of sends to a Durable Object for one request. Defaults to 4.
-     * A question to the rate limiting binding is not a send. Use at least 2, because a refused request makes the group
+     * A question to the rate limiting binding is not a send. Use at least 2, because a rejected request makes the group
      * grow only when it can go to another shard.
      */
     maxAttempts?: number;
@@ -168,10 +73,10 @@ export interface ElasticShardedDOOptions {
     /**
      * Set it to `false` when a request must not run two times. Defaults to `true`.
      *
-     * A shard that refuses a request did not apply it, so the request always goes to another shard. But after an
+     * A shard that rejects a request did not apply it, so the request always goes to another shard. But after an
      * `.overloaded` error of the runtime, it is not certain that the shard did nothing. With `false`, the caller gets this
-     * error, unless `shouldRetry` accepts it, and the error does not make the group grow. So set the `maxRps` of
-     * `ElasticShard` below the rate that overloads the Durable Object.
+     * error, unless `shouldRetry` accepts it, and the error does not make the group grow. So set the
+     * `maxUnitsPerSecond` of `WorkBudget` below the rate that overloads the Durable Object.
      */
     idempotent?: boolean;
 
@@ -195,32 +100,28 @@ export interface ElasticShardedDOOptions {
 }
 
 /**
- * Sends one request to one shard, and returns the reply of `ElasticShard.run()`.
+ * The result of a request to a group.
  */
-export type ElasticDoer<T extends Rpc.DurableObjectBranded | undefined, R> = (
-    stub: DurableObjectStub<T>,
-    shard: ShardId,
-) => Promise<ElasticReply<R>>;
-
-/**
- * The group is overloaded, and the request found no shard that can take it. The message has the number of sends.
- * It is 0 when the rate limiting binding stopped the request before the first send.
- * `cause` is the last error that a send threw, when there is one. It can be an error that `shouldRetry` accepted.
- */
-export class ElasticOverloadedError extends Error {
-    name = "ElasticOverloadedError";
-    readonly overloaded = true;
-}
+export type ElasticResult<R> = WorkResult<R> & {
+    /** The last shard that the request picked: the one that gave the value, or the last one that rejected the request. */
+    shard: ShardId;
+    /**
+     * The number of sends to a Durable Object, from 0 to `maxAttempts`. It is 0 when the rate limiting binding stopped the
+     * request before the first send. `cost` belongs to the last shard that the request picked. So it is 0 when `rejectedBy`
+     * is `limiter`, also when another shard counted units before.
+     */
+    attempts: number;
+};
 
 /** The width doubles after this number of hot shards at one width. */
 const HOT_PICKS_TO_GROW = 2;
-/** At the largest width, the request fails after this number of hot shards. */
+/** At the largest width, the request is rejected after this number of hot shards. */
 const MAX_HOT_PICKS = 4;
 
 /**
  * The width that the requests of this isolate needed. It only decides where the next request starts to look for a shard,
  * so a wrong value costs time only. It halves in each second that has a request, while half of the shards are enough
- * and no shard refuses a request.
+ * and no shard rejects a request.
  */
 class RecentWidth {
     #second = 0;
@@ -257,7 +158,8 @@ const MAX_GROUPS = 1_000;
  * A client for a group of Durable Objects that grows and shrinks with its traffic.
  * Any shard can get any request, so there is no partition key. Use `StaticShardedDO` when a key must reach one shard.
  *
- * Each request looks for a shard below `maxRpsPerShard`, and the rate limiting binding knows the rate of each shard.
+ * Each request looks for a shard below `maxUnitsPerSecondPerShard`, and the rate limiting binding knows the rate of each
+ * shard.
  * The request starts with few shards. When they are hot, it doubles the number of shards, and picks from the new ones.
  *
  * Requests must be idempotent, because a request can run on more than one shard. Otherwise set `idempotent` to `false`.
@@ -271,31 +173,30 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
     #idempotent: boolean;
     #shardGetOptionsFn: ElasticShardedDOOptions["shardGetOptionsFn"];
     #platform: ElasticPlatform;
-    #binding: RateLimit;
-    #delta: number;
+    #counter: UnitCounter;
     /** The ID of shard 0, which is unique for each namespace, jurisdiction, and group. */
     #groupId: string;
 
     constructor(doNamespace: DurableObjectNamespace<T>, options: ElasticShardedDOOptions) {
-        const { maxRpsPerShard, rateLimit, minShards = 1, maxShards = 1_024, maxAttempts = 4 } = options;
+        const { minShards = 1, maxShards = 1_024, maxAttempts = 4 } = options;
         const shardGroupName = options.shardGroupName.trim();
         if (!shardGroupName) {
             throw new Error("Invalid shard group name, must not be empty or only whitespace");
         }
-        for (const [name, value] of Object.entries({ maxRpsPerShard, minShards, maxShards, maxAttempts })) {
+        const { maxUnitsPerSecondPerShard: maxUnits } = options;
+        for (const [name, value] of Object.entries({
+            maxUnitsPerSecondPerShard: maxUnits,
+            minShards,
+            maxShards,
+            maxAttempts,
+        })) {
             assertPositiveInteger(name, value);
         }
         if (maxShards < minShards) {
             throw new Error(`Invalid maxShards [${maxShards}], must not be below minShards [${minShards}]`);
         }
-        if (typeof rateLimit?.binding?.limit !== "function") {
-            throw new Error("Invalid rateLimit.binding, must be a rate limiting binding");
-        }
-        if (!Number.isSafeInteger(rateLimit.limit) || rateLimit.limit < maxRpsPerShard) {
-            throw new Error(
-                `Invalid rateLimit.limit [${rateLimit.limit}], must be an integer of at least maxRpsPerShard`,
-            );
-        }
+        const platform = options.platform ?? defaultPlatform;
+        this.#counter = new UnitCounter(options.rateLimit, maxUnits, "maxUnitsPerSecondPerShard", platform);
 
         this.#doNamespace = options.jurisdiction ? doNamespace.jurisdiction(options.jurisdiction) : doNamespace;
         this.#shardGroupName = shardGroupName;
@@ -305,11 +206,7 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
         this.#maxAttempts = maxAttempts;
         this.#idempotent = options.idempotent ?? true;
         this.#shardGetOptionsFn = options.shardGetOptionsFn;
-        this.#platform = options.platform ?? defaultPlatform;
-        this.#binding = rateLimit.binding;
-        // The `limit` of the binding is fixed. With this `delta`, a key is used up after `maxRpsPerShard` requests.
-        // It is at least 1, because the `limit` is not below `maxRpsPerShard`.
-        this.#delta = Math.floor(rateLimit.limit / maxRpsPerShard);
+        this.#platform = platform;
     }
 
     /**
@@ -328,10 +225,35 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
     }
 
     /**
-     * Send one request to one shard, and try other shards when the shard is overloaded.
-     * @param doer The callback function that calls the Durable Object. It runs one time for each attempt.
+     * Send one request to one shard, and try other shards when the shard rejects it or is overloaded.
+     *
+     * A result with `ok: false` shows that no shard applied the request. It has the last rejection, so `rejectedBy` can be
+     * `limiter` after another shard rejected the request.
+     *
+     * An error of an attempt is thrown, unless another shard takes the request. After an error, a shard can have applied the
+     * request. The next attempt runs after an `.overloaded` error of the runtime, unless `idempotent` is `false`, and after
+     * the errors that `shouldRetry` accepts.
+     * @param send Calls the Durable Object, and returns its result. It runs one time for each attempt, and it must return a
+     *   new object each time, because `call()` adds `shard` and `attempts` to it.
      * @param options With `shouldRetry`, other errors can also send the request to another shard.
-     * @returns The value that the handler returned. If the request fails, the error is thrown.
+     * @returns The value, or who rejected the request, and the cost, the shard, and the number of attempts.
+     */
+    async call<R>(
+        send: (stub: DurableObjectStub<T>, shard: ShardId) => Promise<WorkResult<R>>,
+        options?: TryOneOptions,
+    ): Promise<ElasticResult<R>> {
+        const { result, shard, attempts, failure } = await this.#send(send, options);
+        if (failure) {
+            throw failure.error;
+        }
+        // The same object, so that it keeps the disposer of the RPC result.
+        return Object.assign(result, { shard, attempts });
+    }
+
+    /**
+     * Send one request to one shard, and try other shards when the shard is overloaded.
+     * @returns The value. It throws the error of the request, or an `ElasticOverloadedError` when no shard took it.
+     * @deprecated Use `call()`, which returns a rejected request as a value, and has the cost.
      */
     async one<R>(doer: ElasticDoer<T, R>, options?: TryOneOptions): Promise<R> {
         const response = await this.tryOne(doer, options);
@@ -342,12 +264,38 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
     }
 
     /**
-     * Send one request to one shard, and try other shards when the shard is overloaded.
-     * @param doer The callback function that calls the Durable Object. It runs one time for each attempt.
-     * @param options With `shouldRetry`, other errors can also send the request to another shard.
-     * @returns A `TryResult` object with the `ok` property indicating success or failure, and the last shard picked.
+     * The same as `one()`, but it returns the error in a `TryResult`.
+     * @deprecated Use `call()`, which returns a rejected request as a value, and has the cost.
      */
     async tryOne<R>(doer: ElasticDoer<T, R>, options?: TryOneOptions): Promise<TryResult<R>> {
+        // A reply with no cost counts as 1 unit.
+        const send = doer as (stub: DurableObjectStub<T>, shard: ShardId) => Promise<WorkResult<R>>;
+        const { result, shard, attempts, failure, isLastFailed } = await this.#send(send, options);
+        // With an error that `shouldRetry` accepted, no shard is left, but the group is not overloaded.
+        if (failure && isLastFailed) {
+            return { ok: false, shard, error: failure.error };
+        }
+        if (result.ok) {
+            return { ok: true, shard, result: result.value };
+        }
+        const message = `Shard group [${this.#shardGroupName}] is overloaded after ${attempts} sends`;
+        return { ok: false, shard, error: new ElasticOverloadedError(message, { cause: failure?.error }) };
+    }
+
+    /**
+     * The request of `call()`, `one()`, and `tryOne()`. `failure` has the last error of an attempt. `isLastFailed` shows that
+     * the last attempt had it, and that it was not an overload.
+     */
+    async #send<R>(
+        send: (stub: DurableObjectStub<T>, shard: ShardId) => Promise<WorkResult<R>>,
+        options: TryOneOptions | undefined,
+    ): Promise<{
+        result: WorkResult<R>;
+        shard: ShardId;
+        attempts: number;
+        failure?: { error: unknown };
+        isLastFailed?: boolean;
+    }> {
         const recent = this.#recentWidth();
         recent.startSecond(currentSecond(this.#platform));
         // Half of the recent width, so that the group shrinks when half of the shards are enough.
@@ -360,44 +308,47 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
         let untried = width;
         let hotPicks = 0;
         let sends = 0;
-        let cause: unknown;
+        // After an error, a shard can have applied the request, so the result cannot be a rejection.
+        let failure: { error: unknown } | undefined;
         while (true) {
             const shard = pickShard(first, untried, tried, this.#platform);
             tried.add(shard);
             untried--;
+            const target = `${this.#groupId}/${shard}`;
 
-            let refused = false;
+            let result: WorkResult<R> = { ok: false, rejectedBy: "limiter", cost: 0 };
+            // The shard cannot take more work now, so the group must grow.
+            let isFull = false;
             let failed = false;
-            if (await this.#isHot(shard)) {
+            if (!(await this.#counter.add(target, 1))) {
                 hotPicks++;
             } else {
                 sends++;
                 try {
-                    const reply = await doer(this.stub(shard), shard);
-                    if (reply?.ok === true) {
-                        return { ok: true, shard, result: reply.value };
-                    }
-                    if (reply?.ok !== false) {
-                        const error = new TypeError(
-                            "Invalid reply, the shard must return the reply of ElasticShard.run()",
-                        );
-                        return { ok: false, shard, error };
-                    }
-                    refused = true;
+                    result = await send(this.stub(shard), shard);
                 } catch (error) {
-                    cause = error;
-                    if (this.#idempotent && (error as { overloaded?: boolean } | undefined)?.overloaded) {
-                        refused = true;
-                    } else if (sends >= this.#maxAttempts || !options?.shouldRetry?.(error, sends + 1, shard)) {
-                        return { ok: false, shard, error };
-                    } else {
-                        failed = true;
+                    isFull = this.#idempotent && !!(error as { overloaded?: boolean } | undefined)?.overloaded;
+                    failed = true;
+                    failure = { error };
+                    if (!isFull && (sends >= this.#maxAttempts || !options?.shouldRetry?.(error, sends + 1, shard))) {
+                        return { result, shard, attempts: sends, failure, isLastFailed: true };
                     }
+                }
+                if (!failed) {
+                    try {
+                        await this.#counter.settle(target, result);
+                    } catch (error) {
+                        return { result, shard, attempts: sends, failure: { error }, isLastFailed: true };
+                    }
+                    if (result.ok) {
+                        return { result, shard, attempts: sends };
+                    }
+                    isFull = true;
                 }
             }
 
             const isLargest = width >= this.#maxShards;
-            if (!isLargest && (refused || untried === 0 || hotPicks >= HOT_PICKS_TO_GROW)) {
+            if (!isLargest && (isFull || untried === 0 || hotPicks >= HOT_PICKS_TO_GROW)) {
                 // The shards below the old width are probably hot or full, so the new ones are better.
                 first = width;
                 width = Math.min(width * 2, this.#maxShards);
@@ -410,21 +361,8 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
                 untried = width - tried.size;
             }
             if (sends >= this.#maxAttempts || (isLargest && (untried === 0 || hotPicks >= MAX_HOT_PICKS))) {
-                const message = `Shard group [${this.#shardGroupName}] is overloaded after ${sends} sends`;
-                // With an error that `shouldRetry` accepted, no shard is left, but the group is not overloaded.
-                return { ok: false, shard, error: failed ? cause : new ElasticOverloadedError(message, { cause }) };
+                return { result, shard, attempts: sends, failure, isLastFailed: failed && !isFull };
             }
-        }
-    }
-
-    /** The second is in the key, so each second starts a new count. The binding is a hint, so its errors are ignored. */
-    async #isHot(shard: ShardId): Promise<boolean> {
-        try {
-            const key = `${this.#groupId}/${shard}/${currentSecond(this.#platform)}`;
-            const { success } = await this.#binding.limit({ key, delta: this.#delta });
-            return !success;
-        } catch {
-            return false;
         }
     }
 
@@ -452,14 +390,4 @@ function pickShard(
         if (other >= first && other <= shard) shard++;
     }
     return shard;
-}
-
-function currentSecond(platform: Pick<ElasticPlatform, "now">): number {
-    return Math.floor(platform.now() / 1_000);
-}
-
-function assertPositiveInteger(name: string, value: number): void {
-    if (!Number.isSafeInteger(value) || value <= 0) {
-        throw new Error(`Invalid ${name} [${value}], must be a positive integer`);
-    }
 }

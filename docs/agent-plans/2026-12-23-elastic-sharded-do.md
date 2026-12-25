@@ -32,7 +32,7 @@ load.
 
 `ElasticShardedDO` is a client class for such groups. It needs a
 [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), which counts the
-requests of each shard. `ElasticShard` is a helper for the Durable Object class.
+units of each shard. `WorkBudget` is a helper for the Durable Object class.
 
 ### 1.1 Glossary
 
@@ -40,10 +40,14 @@ requests of each shard. `ElasticShard` is a helper for the Durable Object class.
 -   **Shard** — one Durable Object of a group, with an index from 0.
 -   **Width** — the number of shards that a request can use. The request picks from indexes below it.
 -   **Caller** — one Worker isolate that uses a group.
--   **Target rate** — `maxRpsPerShard`, the rate at which the callers stop to use a shard for the current second.
--   **Shard limit** — `maxRps` of `ElasticShard`, the requests that a shard runs in one second at most.
+-   **Unit** — the measure of work. A request costs 1 unit, unless its handler charges more.
+-   **Cost** — the number of units that one request uses.
+-   **Target rate** — `maxUnitsPerSecondPerShard`, the units per second at which the callers stop to use a shard for the
+    current second.
+-   **Shard limit** — `maxUnitsPerSecond` of `WorkBudget`, the units that a shard can do in one second.
 -   **Hot shard** — a shard for which the binding says that it reached the target rate in this second.
--   **Refusal** — an answer that says that the shard is overloaded and did not apply the request.
+-   **Rejection** — a result with `ok: false`. It says that no Durable Object applied the request.
+-   **Failure** — an error that a request throws. A Durable Object can have applied the request.
 
 ## 2. Goals and requirements
 
@@ -54,23 +58,26 @@ requests of each shard. `ElasticShard` is a helper for the Durable Object class.
 3. A request must find another shard, or a larger width, without a send to a hot shard. The width that one request can
    reach must have no limit except `maxShards`.
 4. The size of the group must not depend on the memory of an isolate, because an isolate can live for one request only.
-5. When the group is at `maxShards`, most of the requests that it cannot serve must fail before a send. Section 4.2.4
+5. When the group is at `maxShards`, most of the requests that it cannot serve must be rejected before a send. Section 4.2.4
    has the condition.
-6. A refusal and a runtime error with `.overloaded === true` must be the same signal.
+6. A rejection of a shard and a runtime error with `.overloaded === true` must be the same signal for the size of the
+   group. The caller must be able to tell them apart.
 7. A Durable Object must get no extra argument from the library, and must need no storage for it.
+8. Requests can have different costs. An expensive request must use more of the rate of a shard than a cheap one, also
+   when only the handler knows the cost.
 
 ### 2.2 Out of scope
 
 -   **Work with a key that must reach one shard.** Use `StaticShardedDO`.
 -   **Use without a rate limiting binding.** An isolate alone cannot know the rate of a shard.
 -   **Finding data that shards stored.** A shard above the width gets no new requests. When it holds data, the
-    application must drain it, for example with an alarm (section 4.2.6).
+    application must drain it, for example with an alarm (section 4.2.7).
 -   **A global concurrency limit.** More shards do not help when the bottleneck is a service behind them.
 -   **An elastic ingest layer for `ShardedReducerDO`.** It can use this class later.
 
 ## 3. Milestones
 
-1. **The classes.** `ElasticShardedDO` and `ElasticShard`, exported from `durable-utils/elastic-sharded-do`.
+1. **The classes.** `ElasticShardedDO` and `WorkBudget`, in the entries of section 4.2.9.
 2. **Production proof.** A deployed Worker shows that a group grows, shrinks, and protects its shards. Section 9 has the
    results of a synthetic load.
 
@@ -85,10 +92,10 @@ Worker isolate                                              Group "delay/orders"
   3. ask the rate limiting binding: is this shard hot?      (no network)
        hot                    -> pick again
        2 hot shards           -> double the width, and pick from the new indexes
-       at maxShards, 4 hot    -> fail
+       at maxShards, 4 hot    -> reject
        not hot                -> send ─────────────────────> shard 0   shard 1   shard 2   shard 3   (4..7 not used)
-  4. reply: a value, or a refusal <───────────────────────── ElasticShard counts the request, and runs the handler
-       refusal                -> double the width, and pick from the new indexes, at most `maxAttempts` sends
+  4. reply: a value, or a rejection <─────────────────────── WorkBudget counts the request, and runs the handler
+       rejection              -> double the width, and pick from the new indexes, at most `maxAttempts` sends
 ```
 
 -   **Growth moves no data.** The width doubles, so the indexes of a smaller width stay in use.
@@ -96,8 +103,8 @@ Worker isolate                                              Group "delay/orders"
     first request of a new isolate finds the right width without a send.
 -   **Shrink needs no signal.** Each request tries half of the recent width first. When half of the shards are enough,
     the requests stay there, and the width halves in each second that has a request.
--   **The reply has one fact for the scaling:** the shard took the request, or it refused it.
--   **A shard protects itself.** The binding is not exact (section 4.2.4), so `ElasticShard` has the exact limit.
+-   **The reply has two facts for the scaling:** the shard took the request or rejected it, and the cost of the request.
+-   **A shard protects itself.** The binding is not exact (section 4.2.4), so `WorkBudget` has its own limit.
 
 #### 4.1.1 The API
 
@@ -105,13 +112,13 @@ In the Durable Object class:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { ElasticShard, type ElasticReply } from "durable-utils/elastic-sharded-do";
+import { WorkBudget, type WorkResult } from "durable-utils/rate-limit";
 
 export class DelayBucketDO extends DurableObject<Env> {
-    #shard = new ElasticShard({ maxRps: 400 });
+    #budget = new WorkBudget({ maxUnitsPerSecond: 400 });
 
-    async add(messages: Message[]): Promise<ElasticReply<{ count: number }>> {
-        return this.#shard.run(async () => {
+    async add(messages: Message[]): Promise<WorkResult<{ count: number }>> {
+        return this.#budget.run(async () => {
             await this.#commit(messages);
             return { count: messages.length };
         });
@@ -122,15 +129,16 @@ export class DelayBucketDO extends DurableObject<Env> {
 In the Worker, or in another Durable Object:
 
 ```ts
-import { ElasticShardedDO } from "durable-utils/elastic-sharded-do";
+import { ElasticShardedDO } from "durable-utils/do-sharding";
 
 const buckets = new ElasticShardedDO(env.DELAY_BUCKET_DO, {
     shardGroupName: `delay/${topic}/${region}`,
-    maxRpsPerShard: 400,
+    maxUnitsPerSecondPerShard: 400,
     rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
 });
 
-const { count } = await buckets.one((stub) => stub.add(messages));
+const result = await buckets.call((stub) => stub.add(messages));
+if (!result.ok) return new Response(result.reason ?? "Too many requests", { status: 429 });
 ```
 
 The Wrangler configuration of the binding:
@@ -149,8 +157,8 @@ The Wrangler configuration of the binding:
 export interface ElasticShardedDOOptions {
     /** The name of the group. A shard has the name `${shardGroupName}-${index}`. */
     shardGroupName: string;
-    /** The target rate of each shard, for each location. `maxRps` of `ElasticShard`, or less with many locations. */
-    maxRpsPerShard: number;
+    /** The target rate of each shard and location. `maxUnitsPerSecond` of `WorkBudget`, or less with many locations. */
+    maxUnitsPerSecondPerShard: number;
     /** `limit` must have the same value as `simple.limit` in the Wrangler configuration. */
     rateLimit: { binding: RateLimit; limit: number };
     /** The smallest width. Defaults to 1. */
@@ -159,7 +167,7 @@ export interface ElasticShardedDOOptions {
     maxShards?: number;
     /** The largest number of sends for one request. Defaults to 4. */
     maxAttempts?: number;
-    /** With `false`, an `.overloaded` error of the runtime is not a refusal. Defaults to `true`. */
+    /** With `false`, an `.overloaded` error of the runtime sends no second request. Defaults to `true`. */
     idempotent?: boolean;
     /** The jurisdiction of all the shards. It is a part of the ID of each shard. */
     jurisdiction?: DurableObjectJurisdiction;
@@ -171,37 +179,58 @@ export interface ElasticShardedDOOptions {
 
 export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
     constructor(doNamespace: DurableObjectNamespace<T>, options: ElasticShardedDOOptions);
-    /** Sends one request to one shard, and tries other shards after a refusal. */
-    one<R>(doer: ElasticDoer<T, R>, options?: TryOneOptions): Promise<R>;
-    /** The same as `one()`, but it returns the error. */
-    tryOne<R>(doer: ElasticDoer<T, R>, options?: TryOneOptions): Promise<TryResult<R>>;
+    /** Sends one request to one shard, and tries other shards after a rejection. */
+    call<R>(
+        send: (stub: DurableObjectStub<T>, shard: ShardId) => Promise<WorkResult<R>>,
+        options?: TryOneOptions,
+    ): Promise<ElasticResult<R>>;
     /** The stub of one shard, for a later request that must reach the same shard, such as an ack. */
     stub(shard: ShardId): DurableObjectStub<T>;
     /** The width that this isolate used last, for logs and metrics. */
     get width(): number;
 }
 
-export type ElasticDoer<T, R> = (stub: DurableObjectStub<T>, shard: ShardId) => Promise<ElasticReply<R>>;
+/**
+ * `shard` is the shard that gave the value, or the last one that rejected the request.
+ * `attempts` is the number of sends.
+ */
+export type ElasticResult<R> = WorkResult<R> & { shard: ShardId; attempts: number };
 
 /** The functions of the shared `Platform` that `ElasticShardedDO` uses. */
 export type ElasticPlatform = Pick<Platform, "now" | "random">;
 
-/** The only type that crosses the RPC. With `ok: false`, the shard did not apply the request. */
-export type ElasticReply<R> = { ok: true; value: R } | { ok: false };
+/** The result that the Durable Object returns over RPC, and that the caller gets. `cost` is 0 when no handler started. */
+export type WorkResult<R> =
+    | { ok: true; value: R; cost: number }
+    | { ok: false; rejectedBy: "limiter" | "budget" | "handler"; reason?: string; cost: number };
 
-export class ElasticShard {
-    constructor(options: { maxRps: number; platform?: Pick<ElasticPlatform, "now"> });
-    run<R>(handler: () => R | Promise<R>): Promise<ElasticReply<R>>;
+export interface WorkContext {
+    /** Adds units to the cost. The cost is the sum of all the calls, and at least 1. */
+    charge(units: number): void;
+    /** Stops the handler, and rejects the request. The handler must not have changed anything. */
+    reject(reason?: string): never;
 }
 
-/** A handler throws this to refuse a request after it started. The handler must not have changed anything. */
-export class ElasticRefusal extends Error {}
-
-/** The request found no shard that can take it. `overloaded` is `true`. */
-export class ElasticOverloadedError extends Error {}
+export class WorkBudget {
+    constructor(options: { maxUnitsPerSecond: number; platform?: Pick<Platform, "now"> });
+    run<R>(handler: (work: WorkContext) => R | Promise<R>): Promise<WorkResult<R>>;
+}
 ```
 
-`TryOneOptions`, `TryResult`, and `ShardId` come from `do-sharding.ts`. A growth sets the width to
+**A rejection is a value, and a failure is an error:**
+
+| What happened                                        | Result                                   |
+| ---------------------------------------------------- | ---------------------------------------- |
+| The handler returned                                 | `ok: true`, with the value and the cost  |
+| The binding found no units left, so nothing was sent | `rejectedBy: "limiter"`                  |
+| The Durable Object used all its units                | `rejectedBy: "budget"`                   |
+| The handler called `work.reject()`                   | `rejectedBy: "handler"`, with the reason |
+| Any other error of the handler, the RPC, or runtime  | The error is thrown                      |
+
+So a caller has one place for each question: `ok` says if the work is done, `rejectedBy` and `cost` are for metrics, and
+an exception is never a normal answer.
+
+`TryOneOptions` and `ShardId` come from `do-sharding.ts`. A growth sets the width to
 `min(2 × width, maxShards)`, so the group can use exactly `maxShards` shards.
 
 The jurisdiction is not an option of `get()`, so it is an option of its own. `Platform` is the interface of
@@ -209,7 +238,7 @@ The jurisdiction is not an option of `get()`, so it is an option of its own. `Pl
 function in `Platform` does not break the applications that give a smaller object.
 
 The constructor must reject a number that is not a positive integer, a `maxShards` below `minShards`, a `limit` below
-`maxRpsPerShard`, and a missing binding.
+`maxUnitsPerSecondPerShard`, and a missing binding. It must also reject a missing rate.
 
 #### 4.2.2 One request
 
@@ -221,57 +250,57 @@ loop:
              hot                                     -> hot = hot + 1
              not hot                                 -> send to the shard, sends = sends + 1
   send       value                                   -> return it
-             refusal                                 -> refused
-             `.overloaded` error, with `idempotent`  -> refused
+             rejection                               -> full
+             `.overloaded` error, with `idempotent`  -> full
              any other error                         -> throw it, unless `shouldRetry` accepts it
-  then     refused, or hot = 2, or all indexes tried -> when width < maxShards:
+  then     full, or hot = 2, or    all indexes tried -> when width < maxShards:
                                                         first = width, width = min(2 × width, maxShards),
                                                         hot = 0
            all new indexes tried at maxShards        -> first = 0
            hot = 4 at maxShards, or all indexes from 0 tried at maxShards, or sends = maxAttempts
-                                                     -> throw ElasticOverloadedError, or the error of this
-                                                        send that `shouldRetry` accepted
+                                                     -> throw the last error of a send, when there is one.
+                                                        Otherwise return the last rejection
 ```
 
 -   **After a growth, the request picks only from the new indexes.** Each second starts with half of the necessary
     width, so the lower half fills up first. A new pick from the lower half is then hot most of the time. It would
     double the width again with no need, or fail a request when the upper half has capacity (section 8).
 -   **At `maxShards`, the request uses the lower indexes again** when it tried all the new ones, and sends are left.
-    Otherwise, a group with a `maxShards` just above its width would refuse a request while it has free shards.
+    Otherwise, a group with a `maxShards` just above its width would reject a request while it has free shards.
 -   **The pick is uniform** over the indexes that the request can use at that time.
 -   **The load is not even.** The lower half of the width runs at about the target rate, and the upper half gets the
     rest.
 -   **One hot shard can be an accident**, so the width doubles after two.
--   **A refusal doubles the width at once**, because a send has a real cost.
+-   **A rejection of a shard doubles the width at once**, because a send has a real cost.
 -   **A request never goes to the same shard again**, also when `shouldRetry` accepts an error. So one broken shard
     cannot fail a request that accepts a retry.
 -   **`maxAttempts` limits the sends.** A question to the binding is not a send. From 1 to 1,024 shards, one request
     asks the binding at most 22 times before its first send.
--   **`maxAttempts` must be 2 or more in practice.** With 1, a refused request cannot reach the larger width. When the
+-   **`maxAttempts` must be 2 or more in practice.** With 1, a rejected request cannot reach the larger width. When the
     binding sees no hot shard, the group then never grows.
--   **`ElasticOverloadedError`** has `overloaded` set to `true`. Its `cause` is the last error that a send threw, when
-    there is one. Its message has the number of sends. After 0 sends, the request reached no shard.
--   **A reply that is not an `ElasticReply` returns a `TypeError`**, and causes no retry. This can happen when a new
-    Worker calls a Durable Object that still runs the old code.
+-   **An error of one send wins over the rejections.** When one send failed and no other shard took the request, the
+    first shard can have applied it. A rejection would say that this did not happen, so the group throws the error.
+-   **The result has the last rejection only.** It can be `limiter` after a shard rejected the request.
+-   **A reply that is not a `WorkResult` throws a `TypeError`**, and causes no retry. This can happen when the
+    RPC method does not return the result of `run()`.
 
 There is no wait between two attempts, because the next attempt goes to another shard.
 
 **The recent width** is one number for each group in the memory of the isolate: the largest width that a request needed
 in this second, or in the last second before it that had a request. It only decides where the next request starts. A
 value that is too low costs questions to the binding. A value that is too high halves in each second in which this
-isolate has a request, and no shard refuses one. So an isolate with few requests shrinks slowly. The numbers are in a
+isolate has a request, and no shard rejects one. So an isolate with few requests shrinks slowly. The numbers are in a
 module-level map, because a Worker can create an `ElasticShardedDO` for each request. The map holds at most 1,000
 groups, and it removes the group with the oldest last use.
 
 **Requests must be idempotent.** A retry goes to another shard, so the second shard cannot know what the first one did.
-A refusal shows that the handler changed nothing. An `.overloaded` error gives no such guarantee. The
+A rejection shows that the handler changed nothing. An `.overloaded` error gives no such guarantee. The
 [documented messages](https://developers.cloudflare.com/durable-objects/observability/troubleshooting/) all describe
 queued requests, but the documentation does not say that the handler never started.
 
 One request can therefore run on two shards. For example, the reader of the data can use a request ID to drop
-duplicates. An application that cannot accept a second run must set `idempotent` to `false`. A refusal still sends the
-request to another shard, because the first shard did not apply it. The caller gets the `.overloaded` errors, and
-`ElasticOverloadedError` then shows that no shard applied the request, unless `shouldRetry` accepted an error.
+duplicates. An application that cannot accept a second run must set `idempotent` to `false`. A rejection still sends the
+request to another shard, because the first shard did not apply it. The caller gets the `.overloaded` errors.
 
 After any other error, it is more likely that the handler ran. So the application must allow this retry with
 `shouldRetry`. The
@@ -285,27 +314,30 @@ The binding has one fixed allowance for each key: `limit` units in each `period`
 
 ```text
 key     = <ID of shard 0>/<shard>/<second>        a new key for each second
-delta   = floor(limit / maxRpsPerShard)
-allowed = ceil(limit / delta)                      requests for one shard and one location in one second
+delta   = max(1, floor(limit × min(units, maxUnitsPerSecondPerShard) / maxUnitsPerSecondPerShard))
+allowed = ceil(limit / delta)                      requests of these units for one shard and location in one second
 ```
 
-| `limit` | `maxRpsPerShard` | `delta` | Allowed per second |
-| ------- | ---------------- | ------- | ------------------ |
-| 50,000  | 50               | 1,000   | 50                 |
-| 50,000  | 400              | 125     | 400                |
-| 50,000  | 600              | 83      | 603                |
-| 10,000  | 600              | 16      | 625                |
+The table has the values for requests of 1 unit:
 
--   **One binding serves every group**, whatever its `maxRpsPerShard`, because the key has the group and the shard.
+| `limit` | `maxUnitsPerSecondPerShard` | `delta` | Allowed per second |
+| ------- | --------------------------- | ------- | ------------------ |
+| 50,000  | 50                          | 1,000   | 50                 |
+| 50,000  | 400                         | 125     | 400                |
+| 50,000  | 600                         | 83      | 603                |
+| 10,000  | 600                         | 16      | 625                |
+
+-   **One binding serves every group**, whatever its `maxUnitsPerSecondPerShard`, because the key has the group and the
+    shard.
 -   **The README must recommend a `limit` of 50,000.** `delta` rounds down, so a shard is never hot below the target
     rate. With 50,000, the error is at most 2% from 50 to 1,000 requests/s, and at most 1 request below 50.
 -   **The `period` can be 10 or 60**, because the library uses each key for one second only.
 -   **Workers that call the same group must use the same `namespace_id`**, because bindings share counts only inside one
     namespace.
 -   **The library cannot read the configured `limit`.** An option above the configured value makes shards look hot too
-    early. The group then uses more shards than necessary, and at `maxShards` it fails requests that a shard can take.
+    early. The group then uses more shards than necessary, and at `maxShards` it rejects requests that a shard can take.
     An option below it makes shards look hot too late.
--   **When `limit()` throws, the shard counts as not hot.** `ElasticShard` still protects it.
+-   **When `limit()` throws, the shard counts as not hot.** `WorkBudget` still protects it.
 
 #### 4.2.4 What the binding does not see
 
@@ -320,27 +352,32 @@ Tests with a deployed Worker in one location (IAD) show how the binding works:
 
 So a shard can get more requests than the target rate:
 
--   **About one more for each machine in each second.** With more machines than `maxRpsPerShard` in one location, the
-    shards refuse more requests, and a request needs more sends. In a full group, most of the requests then reach a
-    shard before they fail (section 8).
+-   **About one more for each machine in each second.** With more machines than `maxUnitsPerSecondPerShard` in one
+    location, the shards reject more requests, and a request needs more sends. In a full group, most of the requests
+    then reach a shard before they are rejected (section 8).
+-   **The cost of the requests that still run**, above 1 unit, because the caller learns it from the reply.
 -   **The target rate for each location**, because locations do not share counts.
 
-#### 4.2.5 `ElasticShard`
+#### 4.2.5 `WorkBudget`
 
-`run()` counts the request in the current second. When the shard already ran `maxRps` requests in this second, it
-answers a refusal. The second is a second of the clock, so up to `2 × maxRps` requests can run around its end. Otherwise
+`run()` counts 1 unit in the current second. When the shard already used `maxUnitsPerSecond` units, it answers a
+rejection. The second is a second of the clock, so up to `2 × maxUnitsPerSecond` units can run around its end. Otherwise
 it calls the handler before it yields, and answers the value.
 
--   When the handler throws `ElasticRefusal`, `run()` answers a refusal. A handler can use it for a limit of its own,
-    for example the bytes that wait for a write.
--   When the handler throws another error, `run()` removes its `.overloaded` property, and throws it again.
+-   When the handler calls `work.reject()`, `run()` answers a rejection with the reason. A handler can use it for a
+    limit of its own, for example the bytes that wait for a write. `reject()` throws a private error, which `run()`
+    compares by identity. So a rejection of another budget cannot reject this request by accident.
+-   When the handler throws another error, `run()` throws it unchanged.
 
-**The second rule is necessary for correctness.** The handler can call another Durable Object, and that object can be
-overloaded. Its error then reaches the caller with the same `.overloaded` property. Without the rule, the caller sends a
-request again that already ran, and grows a group that is not the bottleneck.
+**An `.overloaded` error counts as an overload of the shard, wherever it comes from.** The handler can call another
+Durable Object, and that object can be overloaded. When the handler lets this error through, the group grows, and sends
+the request again. This is safe for the data, because the requests are idempotent, or `idempotent` is `false`. But more
+shards do not help an object that is not a shard, and one request can call it `maxAttempts` times. The library does not
+decide this for the application, because a handler can remove the information easily, and nobody can add it again. The
+JSDoc and the README must say how: throw a new error with the first one as its `cause`.
 
 **The README must recommend one number for the shard limit and the target rate, when the callers are in one location.**
-Two numbers with a fixed ratio are easy to set wrong. With one number, the shard refuses the few requests that the
+Two numbers with a fixed ratio are easy to set wrong. With one number, the shard rejects the few requests that the
 binding lets pass above it, and each of them needs one more send. A shard limit above the target rate prevents these
 sends, but no more requests succeed below the capacity of the group. Section 8 compares the values.
 
@@ -349,61 +386,108 @@ requests only. For example, with a shard limit of 400 and two locations with sim
 the shard at about 400. The best value depends on the locations of the traffic. The JSDoc of both options and the README
 must say this.
 
-`ElasticShard` keeps one counter in memory. After a restart, the counter starts at 0.
+`WorkBudget` keeps one counter in memory. After a restart, the counter starts at 0.
 
-The property is also removed when the application set it on its own error. The JSDoc of `ElasticShard` and `run()`, and
-the README, must say this. A handler refuses a request with `ElasticRefusal` only.
+#### 4.2.6 The cost of a request
 
-#### 4.2.6 Rules for applications
+The cost has two counts, because the shard and the binding have different tasks: the shard protects itself, and the
+binding sizes the group.
+
+```text
+caller   limit(1)
+shard    used = used + 1          before the handler
+         cost = max(1, sum of the units of all `work.charge(units)` calls)
+         used = used + the increase of the cost, in each call
+         result.cost = cost
+caller   limit(result.cost - 1), when this is above 0
+```
+
+-   **The shard counts immediately.** `charge()` adds to the counter while the handler runs, so the shard rejects the
+    next request at once. The units also count when the handler then throws an error.
+-   **`charge()` takes the full cost.** So the 1 unit from the start of the request is a part of the cost, and the
+    shard does not count it again.
+-   **The caller counts only the difference.** If it added the full cost after the reply, a request of 1 unit would
+    count as 2.
+-   **The caller counts the difference in the second of the reply**, because no request asks about an older second.
+-   **A rejected request also counts with its cost**, when the handler charged units before `work.reject()`. A failed
+    request counts as 1 unit in the binding, because an error has no cost.
+-   **The caller cannot give the cost.** It usually does not know it before the reply. Section 5 has the numbers.
+-   **The shard carries the units above its limit into the next seconds.** A request of 1,000 units on a shard with a
+    limit of 500 uses two seconds. Without this rule, the shard takes new requests while it has work for more than one
+    second. The binding does not know these units in the next second, so the shard rejects the requests, and the group
+    grows. An application should split a request that costs more than one second.
+-   **The library does not measure the cost.** The
+    [clock of the runtime](https://developers.cloudflare.com/workers/runtime-apis/performance/) does not advance while
+    code uses the CPU.
+
+#### 4.2.7 Rules for applications
 
 The README must give these rules:
 
 -   Make each request idempotent, or set `idempotent` to `false`.
--   Start with one number for `maxRps` of `ElasticShard` and for `maxRpsPerShard`: the rate that the handler can take,
-    from a measurement. Use a smaller `maxRpsPerShard` when the callers are in many locations.
+-   Start with one number for `maxUnitsPerSecond` of `WorkBudget` and for `maxUnitsPerSecondPerShard`: the rate that
+    the handler can take, from a measurement. Use a smaller `maxUnitsPerSecondPerShard` when the callers are in many
+    locations.
 -   Use one group for each region when callers are in many regions. Locations do not share counts, and a shard is placed
     near the caller that uses it first.
 -   A shard that stores data must drain itself, for example with an alarm. A reader that must find all shards can check
     the indexes below `maxShards`, or each shard can register itself. The callback gets the index of the shard as its
     second argument.
--   Deploy the Durable Object class with `ElasticShard` before, or together with, the first caller. A new RPC method
+-   Deploy the Durable Object class with `WorkBudget` before, or together with, the first caller. A new RPC method
     that wraps the old one keeps the other callers of the old method unchanged.
 
-#### 4.2.7 Invariants
+#### 4.2.8 Invariants
 
-| Invariant                                                                      | Mechanism                                                      |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| A second run of a request does no harm.                                        | Requests are idempotent, or `idempotent` is `false`.           |
-| `.overloaded` at the caller means that this shard is overloaded.               | `run()` removes the property from handler errors.              |
-| A wrong width never changes a result.                                          | The class accepts no key. Any shard can take any request.      |
-| A shard never runs more than `maxRps` requests in one second of the clock.     | `ElasticShard` counts them.                                    |
-| A width that is too large halves in each second with a request and no refusal. | Each request starts with half of the recent width.             |
-| The isolate memory has a bound.                                                | At most 1,000 groups, each with three numbers.                 |
-| The name of a shard never changes.                                             | `${shardGroupName}-${index}`, the format of `StaticShardedDO`. |
+| Invariant                                                                        | Mechanism                                                      |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| A second run of a request does no harm.                                          | Requests are idempotent, or `idempotent` is `false`.           |
+| A rejected request changed nothing.                                              | An error of any send is thrown, and not a rejection.           |
+| A wrong width never changes a result.                                            | The class accepts no key. Any shard can take any request.      |
+| A shard starts no request after it used `maxUnitsPerSecond` units.               | `WorkBudget` counts them, and carries the rest over.           |
+| A width that is too large halves in each second with a request and no rejection. | Each request starts with half of the recent width.             |
+| The isolate memory has a bound.                                                  | At most 1,000 groups, each with three numbers.                 |
+| The name of a shard never changes.                                               | `${shardGroupName}-${index}`, the format of `StaticShardedDO`. |
 
-#### 4.2.8 Code layout and compatibility
+#### 4.2.9 Code layout and compatibility
 
--   `src/elastic-sharded-do.ts` has all the code. `package.json`, `tools/build.mjs`, and `src/index.ts` get the entry.
--   The change adds only new exports, so it needs no migration. A rollback removes the exports.
+-   `src/elastic-sharded-do.ts` has `ElasticShardedDO`, and `src/work-budget.ts` has `WorkBudget` and the types of the results. `src/unit-counter.ts` has the code that they
+    share, and the package does not export it.
+-   `durable-utils/do-sharding` exports `ElasticShardedDO`, next to `StaticShardedDO`. `src/rate-limit.ts` is the entry
+    `durable-utils/rate-limit`, for `WorkBudget` and later utilities that limit the work of Durable
+    Objects. A bundler removes the classes that an application does not import.
+-   No class of the new API crosses an RPC, so no code needs `instanceof`.
+-   The entry `durable-utils/elastic-sharded-do` of 0.3.9 stays, and it is the only one with the deprecated names. Each
+    entry has its own copy of the classes. So `one()` throws an `ElasticOverloadedError` that is an instance of the class
+    of the same entry only.
+-   Version 0.4.0 keeps the API of 0.3.9 as deprecated. `src/elastic-deprecated.ts` has its names, and
+    `elastic-sharded-do.ts` exports them. `one()` and `tryOne()` use the same private method as `call()`, and `ElasticShard`
+    uses `WorkBudget`. `ElasticShard` still removes `.overloaded` from the errors of its handler, as in 0.3.9. To remove
+    the old API, delete this file, its export, the old entry, and the two methods. Only `maxRpsPerShard` has no
+    deprecated name, because it is an option of the caller, and it changes nothing in the RPC or in the keys of the
+    binding.
+-   The reply over RPC only gets more properties. So callers and Durable Objects with different versions, or with
+    different APIs, work together during a gradual deployment. The result of a Durable Object with 0.3.9 has no `cost`
+    and no `rejectedBy`.
 -   The binding must accept `delta`: Wrangler 4.157.0 and `@cloudflare/workers-types` 5.20261106.1, or later versions.
 
-#### 4.2.9 Testing
+#### 4.2.10 Testing
 
 -   **Unit tests** with a binding that gives a fixed answer for each shard: each rule of section 4.2.2, each limit, and
     the return to `minShards`.
--   **Tests in the Workers runtime** with a real Durable Object: a refusal, an `.overloaded` error, a nested
-    `.overloaded` error, and other errors. One test uses the local rate limiting binding.
+-   **Tests in the Workers runtime** with a real Durable Object: a rejection, an `.overloaded` error, a nested
+    `.overloaded` error, and other errors. Some tests use the local rate limiting binding.
 -   **A simulation test** with the real classes in virtual time, and a model of the binding. It asserts the behavior of
     section 8 at a smaller scale, with isolates that live, and with a new isolate for each request.
 
-#### 4.2.10 Cost
+#### 4.2.11 Price
 
--   **The common path** is one `limit()` call and one RPC. It writes nothing to storage.
+-   **The common path** is one `limit()` call and one RPC. A request that costs more than 1 unit needs one more
+    `limit()` call. It writes nothing to storage.
 -   **A steady group** asks the binding 1.3 to 1.9 times for each request in the simulation, from up to 200 machines. A
     new isolate asks about 9 times for 128 shards, and at most 16 times.
--   **A refusal** adds one Durable Object request, which is billed, and one round trip. In the simulation, 2% to 9% of
-    the requests needed one more send with 10 to 50 machines and a target rate of 400. With a target rate of 50, it was
-    12% to 23%.
+-   **A rejection of a shard** adds one Durable Object request, which is billed, and one round trip. In the simulation,
+    2% to 9% of the requests needed one more send with 10 to 50 machines and a target rate of 400. With a target rate of
+    50, it was 12% to 23%.
 
 ### 4.3 Open questions
 
@@ -414,48 +498,58 @@ measure with the traffic of an application.
 
 ## 5. Alternative options
 
-| Option                                                           | Reason it is not chosen                                                                                                                                                                     |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A Durable Object or KV record that stores the width              | It is one more part to deploy, and one object on the scaling path.                                                                                                                          |
-| Work without the binding, from refusals only                     | Each isolate must learn the width from failed sends. The Durable Object must also estimate the demand of the group, and the caller must send its width with each request.                   |
-| Each isolate keeps a width, and halves it after 30 s of low load | Two hot shards by accident double the width for 30 s, so a burst used two times more shards in the simulation (section 8).                                                                  |
-| No memory in the isolate: each request starts at `minShards`     | Each request asks the binding about 9 times for 128 shards. With many machines, the first shards get one more request from each of them (section 8).                                        |
-| Pick from all the indexes after a growth                         | The lower half is hot, so requests double the width by accident. The group used two to four times more shards, and failed requests below its capacity (section 8).                          |
-| A longer key than one second                                     | A shard that used its budget early does nothing until the key changes. With a full group and 5 s, a third of the capacity stayed in use on the platform.                                    |
-| A low `limit`, and more than one binding key for each shard      | Each key fills separately, so some keys are full before the budget is used. The first call of a machine can pass for each key. On the platform, 5 keys gave 37% more sends to a full group. |
-| Only the binding, with no limit in the shard                     | The binding counts one location only, and each machine can pass one more request. It cannot protect a shard.                                                                                |
-| The Durable Object throws an error for a refusal                 | The runtime keeps the properties of an error only with a compatibility date from 2026-04-21, or with a flag.                                                                                |
-| Set `maxAttempts` to 1 for a request that is not idempotent      | Refusals then never make the group grow, although a refused request is safe to send again.                                                                                                  |
-| A shard limit of two times the target rate                       | The application must then know and keep a ratio between two numbers in two places.                                                                                                          |
-| A largest width of `minShards × 2^k`                             | With a `maxShards` of 48, the group used only 32 shards, and failed 16% of the requests that 48 shards can take in the simulation.                                                          |
-| Send to a hot shard when the width cannot grow                   | A full group then gets the full volume of an attack.                                                                                                                                        |
+| Option                                                                    | Reason it is not chosen                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A Durable Object or KV record that stores the width                       | It is one more part to deploy, and one object on the scaling path.                                                                                                                                                                                                           |
+| Work without the binding, from rejections only                            | Each isolate must learn the width from failed sends. The Durable Object must also estimate the demand of the group, and the caller must send its width with each request.                                                                                                    |
+| Each isolate keeps a width, and halves it after 30 s of low load          | Two hot shards by accident double the width for 30 s, so a burst used two times more shards in the simulation (section 8).                                                                                                                                                   |
+| No memory in the isolate: each request starts at `minShards`              | Each request asks the binding about 9 times for 128 shards. With many machines, the first shards get one more request from each of them (section 8).                                                                                                                         |
+| Pick from all the indexes after a growth                                  | The lower half is hot, so requests double the width by accident. The group used two to four times more shards, and failed requests below its capacity (section 8).                                                                                                           |
+| A longer key than one second                                              | A shard that used its budget early does nothing until the key changes. With a full group and 5 s, a third of the capacity stayed in use on the platform.                                                                                                                     |
+| A low `limit`, and more than one binding key for each shard               | Each key fills separately, so some keys are full before the budget is used. The first call of a machine can pass for each key. On the platform, 5 keys gave 37% more sends to a full group.                                                                                  |
+| Only the binding, with no limit in the shard                              | The binding counts one location only, and each machine can pass one more request. It cannot protect a shard.                                                                                                                                                                 |
+| The Durable Object throws an error for a rejection                        | The runtime keeps the properties of an error only with a compatibility date from 2026-04-21, or with a flag.                                                                                                                                                                 |
+| Set `maxAttempts` to 1 for a request that is not idempotent               | Rejections then never make the group grow, although a rejected request is safe to send again.                                                                                                                                                                                |
+| A second send at the same width before a rejection doubles it             | A bad request that all shards reject makes the group grow less, and the group uses fewer shards. But with 1% of the requests at 1,000 units, 1% to 3% of the requests failed in the simulation, and none without this rule. Each request also needed 2.0 sends, and not 1.4. |
+| The caller gives an estimate of the cost before the send                  | The caller usually does not know it, and `cost` then has two meanings. In the simulation of section 8, an exact estimate changed the shards only with a round trip of 200 ms (32 and not 64), and removed about one question for each request.                               |
+| Only the caller counts the cost, after the reply                          | The shard then accepts too much work. In a prototype, the p99 latency was 2.4 s, and 75 ms when the shard counts too (section 8).                                                                                                                                            |
+| The shard forgets the units above its limit when the second ends          | With 1% of the requests at 1,000 units and a limit of 500, only 43.5% of the requests finished in the 11 s after the start of the measurement in a prototype.                                                                                                                |
+| An overload error for the caller, and two methods that throw or return it | The same rejection then has two forms, and the caller must know which method uses which one. An overload is a normal answer of a rate limiter.                                                                                                                               |
+| A wrapper that has the methods of the stub                                | The types of generic RPC methods are lost, and TypeScript fails with "excessively deep" types.                                                                                                                                                                               |
+| The name `maxComputeUnits`                                                | It does not say that the value is a rate, and a unit is not always CPU work.                                                                                                                                                                                                 |
+| A shard limit of two times the target rate                                | The application must then know and keep a ratio between two numbers in two places.                                                                                                                                                                                           |
+| A largest width of `minShards × 2^k`                                      | With a `maxShards` of 48, the group used only 32 shards, and failed 16% of the requests that 48 shards can take in the simulation.                                                                                                                                           |
+| `run()` removes `.overloaded` from the errors of the handler              | The caller loses the information, and an error that then has only `.retryable` looks like one that it can retry.                                                                                                                                                             |
+| Send to a hot shard when the width cannot grow                            | A full group then gets the full volume of an attack.                                                                                                                                                                                                                         |
 
 ## 6. Frequently asked questions
 
-**Why does `one()` accept no partition key?** A key means that a request must reach one shard. A group that changes its
+**Why does `call()` accept no partition key?** A key means that a request must reach one shard. A group that changes its
 width cannot keep that promise.
 
-**What happens when the group is at `maxShards`, and still overloaded?** `one()` throws `ElasticOverloadedError` for
-each request that finds no shard, and the application can answer 503. Most of these requests reach no shard, when the
-location has fewer machines than `maxRpsPerShard`.
+**What happens when the group is at `maxShards`, and still overloaded?** `call()` returns a rejection for each request
+that finds no shard, and the application can answer 429 or 503. It throws the error when the runtime threw an
+`.overloaded` error for one of the sends. Most of these requests reach no shard, when the location
+has fewer machines than `maxUnitsPerSecondPerShard`.
 
-**What happens when the shards are slower than the target rate?** They refuse, or the runtime throws `.overloaded`. Each
-refusal doubles the width of the request, so the group uses more shards. With shards at half of the target rate, no
-request failed in the simulation, and each request needed 1.27 sends. With `idempotent` set to `false`, only a refusal
+**What happens when the shards are slower than the target rate?** They reject, or the runtime throws `.overloaded`. Each
+rejection doubles the width of the request, so the group uses more shards. With shards at half of the target rate, no
+request failed in the simulation, and each request needed 1.27 sends. With `idempotent` set to `false`, only a rejection
 makes the group grow. The shard limit must then be below the rate that overloads the runtime.
 
-**What happens when one shard refuses all the time?** A refused request goes to another shard (section 8). But a refusal
-doubles the width, so a busy isolate does not shrink fully. So the group can stay larger than necessary. When the shard
-throws another error, `shouldRetry` must accept it. Otherwise the request fails, also when each request picks this shard
-first.
+**What happens when one shard rejects all the time?** A rejected request goes to another shard (section 8). But a
+rejection doubles the width, so a busy isolate does not shrink fully. So the group can stay larger than necessary. When
+the shard throws another error, `shouldRetry` must accept it. Otherwise the request fails, also when each request picks
+this shard first.
 
-**Can an application change `minShards`, `maxShards`, `maxRpsPerShard`, or `maxRps` later?** Yes, because no shard
-stores them.
+**Can an application change `minShards`, `maxShards`, `maxUnitsPerSecondPerShard`, or `maxUnitsPerSecond` later?** Yes,
+because no shard stores them.
 
 ## 7. References
 
 -   [Durable Objects: error handling](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/)
--   [Durable Objects: automatic retries](https://developers.cloudflare.com/durable-objects/best-practices/automatic-retries/)
+-   [Durable Objects: automatic
+    retries](https://developers.cloudflare.com/durable-objects/best-practices/automatic-retries/)
 -   [Durable Objects: overload errors](https://developers.cloudflare.com/durable-objects/observability/troubleshooting/)
 -   [Workers: rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 -   [Workers RPC: error handling](https://developers.cloudflare.com/workers/runtime-apis/rpc/error-handling/)
@@ -466,6 +560,7 @@ stores them.
 
 The classes of the library ran in virtual time. The model of the binding has the properties of section 4.2.4, with a
 delay of 2 ms. These results show how the width behaves. They do not show production latency.
+In the tables of sections 8 and 9, a failed request is one that no shard took: `call()` rejected it, or threw an error.
 
 If a table does not say otherwise, the target rate and the shard limit are 50 requests/s, the round trip is 20 ms,
 `minShards` is 1, `maxShards` is 1,024, and 50 isolates run on 50 machines. A burst goes from 150 to 4,000 requests/s
@@ -488,10 +583,10 @@ the requests that the binding lets pass are a large part of it. Each row is from
 | 500 requests/s from 1,000 machines, 30 s               | 1.1%   | 1.92                   | 2.0                        | 16          | 407 requests/s            |
 | 1,000 requests/s, 30 s                                 | 0%     | 1.21                   | 1.3                        | 32          | 103 requests/s            |
 | 20 requests/s, 60 s                                    | 0%     | 1.00                   | 1.0                        | 1           | 20 requests/s             |
-| 1,000 requests/s, each shard refuses above 25          | 0%     | 1.27                   | 1.3                        | 64          | 97 requests/s             |
-| 1,000 requests/s, shard 0 refuses each request         | 0%     | 1.28                   | 1.4                        | 32          | 102 requests/s            |
+| 1,000 requests/s, each shard rejects above 25          | 0%     | 1.27                   | 1.3                        | 64          | 97 requests/s             |
+| 1,000 requests/s, shard 0 rejects each request         | 0%     | 1.28                   | 1.4                        | 32          | 102 requests/s            |
 
-"Failed" is 0% below 0.01%. "Largest rate" counts the refused requests too.
+"Failed" is 0% below 0.01%. "Largest rate" counts the rejected requests too.
 
 **The shard limit.** The values are the shard limit divided by the target rate. The columns have the sends for each
 request:
@@ -544,6 +639,23 @@ The new indexes need more sends, because the group has fewer shards.
 An isolate that keeps its width until 30 s of low load used 256 shards in the burst, and still more than 200 shards 10 s
 after it. This run had a shard limit of two times the target rate.
 
+**The cost of a request.** Each shard does one request at a time, and 1 unit is 1 ms of work. The load is 10,000 units/s
+from 20 machines, and each request costs 10 units. The target rate and the shard limit are 500 units/s, so 20 shards are
+necessary. The measurement starts after 4 s and has 8 s of requests.
+
+| Who counts the cost | Round trip | Shards used | Sends for each request | Questions for each request | p99 latency         |
+| ------------------- | ---------- | ----------- | ---------------------- | -------------------------- | ------------------- |
+| Nobody              | 20 ms      | 2           | 1.00                   | 1.5                        | No request finished |
+| Shard               | 20 ms      | 64          | 1.17                   | 1.2                        | 70 ms               |
+| Shard and reply     | 20 ms      | 32          | 1.18                   | 2.3                        | 75 ms               |
+| Shard               | 200 ms     | 64          | 1.20                   | 1.2                        | 426 ms              |
+| Shard and reply     | 200 ms     | 64          | 1.21                   | 2.5                        | 429 ms              |
+
+No request failed, but in the first row no request finished in time. The count of the shard protects it, and the count
+of the binding keeps the group small. The model has no overload errors of the runtime. With 1% of the requests at 1,000
+units and the others at 1 unit, each request finished when the shard and the reply counted the cost, but the group used
+185 to 238 shards.
+
 **A full group.** 4,000 requests/s for 8 s, which is 32,000 requests:
 
 | `maxShards` | Machines | Capacity in 8 s | Successful | Failed with no send | Failed after a send | Sends for each request |
@@ -583,7 +695,7 @@ location (IAD) in 5 to 69 isolates, and the target rate and the shard limit were
     first 500 ms, which includes the start of new Durable Objects. After 2 s, it was 18 to 53 ms, and 92% to 93% of the
     requests succeeded with the first send.
 -   **Use one group for each region.** Each location counted its own requests, so the first shards got the target rate
-    from each location, and they refused. In the first second of the burst, 13% to 17% of the requests failed.
+    from each location, and they rejected them. In the first second of the burst, 13% to 17% of the requests failed.
 
 **Growth and shrink.** 1,000, 4,000, and 1,000 requests/s for 10 to 15 s each: no request failed, and the group used 32,
 128, and 58 shards at the end of each part. From 800 to 20 requests/s: 31 shards, then 13 in the first 3 s, 4 in the
