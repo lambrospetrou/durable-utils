@@ -2,9 +2,34 @@
 
 ## 0.4.0 (Unreleased)
 
--   Fixed a group that refused a request while it had free shards, when `maxShards` was just above the number of shards in use.
+This version has a new API for `ElasticShardedDO`. The API of 0.3.9 still works, but it is deprecated, except for one option that has a new name.
+
+-   Added `durable-utils/rate-limit`, the import path for the utilities that limit the work of Durable Objects: `WorkBudget` and its types. The `durable-utils` root import has it as `RateLimiting`.
+-   Added `ElasticShardedDO` to `durable-utils/do-sharding`, next to `StaticShardedDO`.
+-   Added request costs. A handler gives the cost of a request with `work.charge(units)`, and an expensive request uses more of the rate of a Durable Object. A request costs at least 1 unit, which is the default. The caller gets the cost with the result.
+-   Added `WorkBudget` and `WorkResult`, which the Durable Objects of `ElasticShardedDO` use. It replaces `ElasticShard`.
+-   Added `call()` to `ElasticShardedDO`. It replaces `one()` and `tryOne()`. A rejected request is a value and not an error: it returns `{ ok: true, value, cost, shard, attempts }` or `{ ok: false, rejectedBy, reason?, cost, shard, attempts }`, and it throws all the other errors.
+-   **Breaking:** renamed the `maxRpsPerShard` option of `ElasticShardedDO` to `maxUnitsPerSecondPerShard`. The meaning is the same. Only the code that creates the group must change.
+-   Deprecated `durable-utils/elastic-sharded-do` and the names in the table below. The deprecated names are only in this old path.
+-   Fixed a group that rejected a request while it had free shards, when `maxShards` was just above the number of shards in use.
 -   Fixed a group that shrank too fast when concurrent requests of one Worker isolate had different clocks.
 -   Fixed an endless loop when `platform.random()` of a group always returned the same number.
+
+Workers and Durable Objects with 0.3.9 and 0.4.0 can call each other, also when they use different APIs. So a gradual deployment needs no special order. The results of a Durable Object with 0.3.9 have no `cost` and no `rejectedBy`. The message of an `ElasticRefusal` now reaches the callers that use `call()`, as `reason`.
+
+To move to the new API, change the Durable Object first. TypeScript does not accept a method that returns `ElasticReply` in `call()`, but `one()` and `tryOne()` accept a `WorkResult`.
+
+| Deprecated                                                                   | New                                                                                                                                                                                                                                                                              |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `durable-utils/elastic-sharded-do`, and `ElasticSharding` of the root import | `ElasticShardedDO` from `durable-utils/do-sharding`, and `WorkBudget` from `durable-utils/rate-limit`. Change the import of a caller together with its `one()` and `tryOne()` calls, because the classes of the two paths are different for `instanceof ElasticOverloadedError`. |
+| `ElasticShard` and `ElasticReply`                                            | `WorkBudget` and `WorkResult`                                                                                                                                                                                                                                                    |
+| `new ElasticShard({ maxRps })`                                               | `new WorkBudget({ maxUnitsPerSecond })`                                                                                                                                                                                                                                          |
+| `ElasticShard.run()` deletes `.overloaded` of the errors of a handler        | `WorkBudget.run()` throws the errors unchanged. An `.overloaded` error of another Durable Object that the handler calls makes the group grow, and send the request again. To prevent this, catch the error in the handler and throw a new one.                                   |
+| `throw new ElasticRefusal()`                                                 | `work.reject(reason)`, with the `work` argument of the handler                                                                                                                                                                                                                   |
+| `const value = await group.one(doer)`                                        | `const result = await group.call(send)`, then check `result.ok`, and read `result.value`                                                                                                                                                                                         |
+| `const result = await group.tryOne(doer)`                                    | `const result = await group.call(send)`. `result.result` is now `result.value`. A result has no `error`: `call()` throws it, so add a `try` block.                                                                                                                               |
+| `ElasticOverloadedError`                                                     | `result.ok === false`, with `result.rejectedBy`. When the runtime threw an `.overloaded` error for one of the attempts, `call()` throws this error.                                                                                                                              |
+| `ElasticDoer`, `ElasticShardOptions`                                         | No type for the callback, and `WorkBudgetOptions`                                                                                                                                                                                                                                |
 
 ## 0.3.9 (2026-12-25)
 

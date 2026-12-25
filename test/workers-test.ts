@@ -8,7 +8,7 @@ import {
     AcceptResult,
     BallotNumber,
 } from "../src/experimental/consensus/caspaxos";
-import { ElasticRefusal, ElasticReply, ElasticShard } from "../src/elastic-sharded-do";
+import { WorkBudget, type WorkResult } from "../src/work-budget";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
 export class SQLiteDO extends DurableObject {
@@ -58,7 +58,7 @@ export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode
 export class ElasticDO extends DurableObject<Env> {
     #busy = false;
     #handled = 0;
-    #shard = new ElasticShard({ maxRps: 1_000 });
+    #budget = new WorkBudget({ maxUnitsPerSecond: 1_000 });
 
     setBusy(busy: boolean) {
         this.#busy = busy;
@@ -68,24 +68,32 @@ export class ElasticDO extends DurableObject<Env> {
         return this.#handled;
     }
 
-    async echo(value: string): Promise<ElasticReply<string>> {
-        return this.#shard.run(() => {
-            if (this.#busy) throw new ElasticRefusal("not now");
+    async echo(value: string): Promise<WorkResult<string>> {
+        return this.#budget.run((work) => {
+            if (this.#busy) work.reject("not now");
             this.#handled++;
             return value;
         });
     }
 
-    async fail(): Promise<ElasticReply<string>> {
-        return this.#shard.run(async () => {
+    async work(units: number): Promise<WorkResult<number>> {
+        return this.#budget.run((work) => {
+            this.#handled++;
+            work.charge(units);
+            return units;
+        });
+    }
+
+    async fail(): Promise<WorkResult<string>> {
+        return this.#budget.run(async () => {
             this.#handled++;
             throw new Error("handler failed");
         });
     }
 
     /** The handler calls another Durable Object, and that one is overloaded. */
-    async callOverloaded(): Promise<ElasticReply<string>> {
-        return this.#shard.run(async () => {
+    async callOverloaded(): Promise<WorkResult<string>> {
+        return this.#budget.run(async () => {
             this.#handled++;
             return await this.env.ElasticDO.getByName("nested").throwOverloaded();
         });

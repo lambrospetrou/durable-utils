@@ -1,6 +1,6 @@
 {
     "name": "durable-utils",
-    "version": "0.3.9",
+    "version": "0.4.0",
     "description": "Utilities for Cloudflare Durable Objects and Workers, including SQL migrations, sharding and retry utilities, and more.",
     "module": "index.esm.js",
     "main": "index.esm.js",
@@ -34,6 +34,10 @@
         "./elastic-sharded-do": {
             "types": "./elastic-sharded-do.d.ts",
             "default": "./elastic-sharded-do.esm.js"
+        },
+        "./rate-limit": {
+            "types": "./rate-limit.d.ts",
+            "default": "./rate-limit.esm.js"
         }
     },
     "scripts": {

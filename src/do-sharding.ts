@@ -2,6 +2,13 @@ import { xxHash32 } from "js-xxhash";
 import { stubByName } from "./do-utils";
 import { tryWhile } from "./retries";
 
+export {
+    type ElasticPlatform,
+    type ElasticResult,
+    ElasticShardedDO,
+    type ElasticShardedDOOptions,
+} from "./elastic-sharded-do.js";
+
 // Golden Ratio constant used for better hash scattering
 // See https://softwareengineering.stackexchange.com/a/402543
 const GOLDEN_RATIO = 0x9e3779b1;

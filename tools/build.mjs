@@ -13,6 +13,7 @@ build({
         "src/retries.ts",
         "src/experimental/region-placer.ts",
         "src/elastic-sharded-do.ts",
+        "src/rate-limit.ts",
     ],
     bundle: true,
     // minify: true,

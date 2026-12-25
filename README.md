@@ -215,7 +215,7 @@ describe("shardGroupName", async () => {
 Use it when **any** Durable Object of the group can take **any** request, for example for ingest buffers, batchers, or gateways to another service.
 When a key must always reach the same Durable Object, use [`StaticShardedDO`](#staticshardeddo).
 
-It needs a [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), which counts the requests of each shard. There is no coordinator, no configuration store, and no storage.
+It needs a [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), which counts the units of work of each shard. There is no coordinator, no configuration store, and no storage.
 
 ### Example
 
@@ -227,23 +227,24 @@ Add the binding to your Wrangler configuration. One binding can serve all your g
 ]
 ```
 
-In your Durable Object, wrap the work of the RPC method with `ElasticShard.run()`:
+In your Durable Object, wrap the work of the RPC method with `WorkBudget.run()`, and return its result:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
-import { ElasticRefusal, ElasticShard, type ElasticReply } from "durable-utils/elastic-sharded-do";
+import { WorkBudget, type WorkResult } from "durable-utils/rate-limit";
 
 export class IngestDO extends DurableObject<Env> {
-    // The largest number of requests that this Durable Object runs in one second. It refuses the others.
-    #shard = new ElasticShard({ maxRps: 400 });
+    // The units of work that this Durable Object can do in one second. It rejects the requests above it.
+    // A request costs 1 unit by default, so this is 400 requests per second.
+    #budget = new WorkBudget({ maxUnitsPerSecond: 400 });
     #waiting: string[] = [];
 
-    async add(events: string[]): Promise<ElasticReply<{ count: number }>> {
-        return this.#shard.run(async () => {
-            // Optional: refuse for a reason of your own. The request goes to another Durable Object of the group.
+    async add(events: string[]): Promise<WorkResult<{ count: number }>> {
+        return this.#budget.run(async (work) => {
+            // Optional: reject for a reason of your own. The request goes to another Durable Object of the group.
             // Do this before you change anything.
             if (this.#waiting.length + events.length > 10_000) {
-                throw new ElasticRefusal("Too many events wait");
+                work.reject("Too many events wait");
             }
             this.#waiting.push(...events);
             // Your code writes the waiting events, and removes them from the list.
@@ -256,46 +257,88 @@ export class IngestDO extends DurableObject<Env> {
 In your Worker, or in another Durable Object:
 
 ```ts
-import { ElasticShardedDO } from "durable-utils/elastic-sharded-do";
+import { ElasticShardedDO } from "durable-utils/do-sharding";
 
 const ingest = new ElasticShardedDO(env.INGEST_DO, {
     shardGroupName: "events",
-    // The same number as `maxRps` in the Durable Object, or less when the requests come from many locations.
-    maxRpsPerShard: 400,
+    // The same number as `maxUnitsPerSecond` in the Durable Object, or less when the requests come from many locations.
+    maxUnitsPerSecondPerShard: 400,
     // The same `limit` as in the Wrangler configuration.
     rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
 });
 
-const { count } = await ingest.one((stub) => stub.add(events));
+const result = await ingest.call((stub) => stub.add(events));
+if (!result.ok) {
+    // No Durable Object applied the request.
+    return new Response(result.reason ?? "Too many requests", { status: 429 });
+}
+console.log(result.value.count, result.cost);
 ```
 
-`one()` throws the error when the request fails, and `tryOne()` returns it.
-When the group has no shard that can take the request, the error is an `ElasticOverloadedError`.
+### Results and errors
+
+`call()` returns the `WorkResult` of the Durable Object. **A rejection is a value, and a failure is an error:**
+
+| What happened                                      | `call()`                                             |
+| -------------------------------------------------- | ---------------------------------------------------- |
+| The handler returned                               | `{ ok: true, value, cost }`                          |
+| The binding found no units left for the last shard | `{ ok: false, rejectedBy: "limiter", cost: 0 }`      |
+| The Durable Object used all its units              | `{ ok: false, rejectedBy: "budget", cost: 0 }`       |
+| The handler called `work.reject(reason)`           | `{ ok: false, rejectedBy: "handler", reason, cost }` |
+| The handler threw an error, or the RPC call failed | It throws the error, as each RPC call does.          |
+
+-   **After a rejection, no Durable Object applied the request**, so it is safe to send it again later. After an error, this is not certain.
+-   **A group tries other shards after a rejection**, and the result has only the last one. It also has the `shard` that gave the result, and `attempts`, the number of sends to a Durable Object. When the runtime threw an `.overloaded` error for one attempt, and no other shard took the request, `call()` throws this error.
+-   **Use `cost` and `rejectedBy` for your metrics.** `cost` is what the Durable Object counted, also when the handler called `work.reject()`. An error has no `cost`. For a group, `cost` belongs to the last shard that the request picked, so it is 0 when `rejectedBy` is `limiter`.
 
 ### How it works
 
-1.  The request picks a random shard, and asks the binding if this shard already has `maxRpsPerShard` requests in this second. This does not use the network.
+1.  The request picks a random shard, and asks the binding if this shard already has `maxUnitsPerSecondPerShard` units of work in this second. This does not use the network.
 2.  When it has, the shard is hot, and the request picks another one. After two hot shards, the request doubles the number of shards, and picks from the new ones.
-3.  When the group is at `maxShards`, the request fails after four hot shards.
-4.  Otherwise the request goes to the shard. When the shard refuses it, or the runtime throws an `.overloaded` error, the request doubles the number of shards, and goes to a new one. It is sent at most `maxAttempts` times.
+3.  When the group is at `maxShards`, the binding rejects the request after four hot shards.
+4.  Otherwise the request goes to the shard. When the shard rejects it, or the runtime throws an `.overloaded` error, the request doubles the number of shards, and goes to a new one. It is sent at most `maxAttempts` times.
 
 The next request starts with half of the shards that were necessary in the last second, so the group shrinks when half of them are enough.
 This start value is the only state in the isolate. A new isolate starts at `minShards`, and finds the right number with a few more questions to the binding.
 
+### Requests with different costs
+
+A request costs 1 unit by default. When some requests are more expensive, the handler can set its cost with `work.charge()`. Then fewer requests fit into `maxUnitsPerSecond`, and the group grows earlier:
+
+```ts
+async search(query: string): Promise<WorkResult<Row[]>> {
+    return this.#budget.run((work) => {
+        const cursor = this.ctx.storage.sql.exec<Row>("SELECT * FROM events WHERE name = ?", query);
+        const rows = cursor.toArray();
+        // A query that reads 1,000 rows costs 10 units. A request costs at least 1 unit.
+        work.charge(cursor.rowsRead / 100);
+        return rows;
+    });
+}
+```
+
+`WorkBudget` counts the units immediately. The result has the total cost, and `ElasticShardedDO` adds it to the count of the binding, so the caller does not need to know the cost. The request does not count two times: the binding counts 1 unit before the send, and the rest after the reply.
+
+-   **Choose what 1 unit is**, for example 1 ms of work for your cheapest request. The clock of the Workers runtime does not advance while code uses the CPU, so you cannot measure this time in the handler. Use a number that grows with the work, such as rows, bytes, or messages.
+-   **`charge()` takes the full cost**, so a request of 10 units calls `work.charge(10)`. When a request calls it more than one time, the units add up. A request costs at least 1 unit, also with no call.
+-   **Call `charge()` early:** as soon as you know the cost, and before you wait for I/O.
+-   **A request that fails with an error counts as 1 unit in the binding**, because its cost is lost. `WorkBudget` counts all the units that a failed handler charged.
+-   **Keep the cost of one request below the units of one second.** A request with a larger cost runs, and the shard then rejects other requests until the next seconds paid for it. Each rejection makes the group grow, so split such a request.
+
 ### Rules
 
--   **Make each request idempotent, or set `idempotent` to `false`.** After an `.overloaded` error of the runtime, the request goes to another shard, and it is not certain that the first shard did nothing. With `false`, you get this error, and only a request that a shard refused goes to another shard. Only a refusal then makes the group grow, so set `maxRps` below the rate that overloads the Durable Object.
--   Other errors fail the request, unless your `shouldRetry` option accepts them: `ingest.one(doer, { shouldRetry })`. The next attempt goes to another shard.
--   **Start with the same number for `maxRps` of `ElasticShard` and for `maxRpsPerShard`:** the requests per second that your handler can take. The binding is not exact, so a shard can get more than `maxRpsPerShard`. The first request of each machine in a second can pass, and each Cloudflare location counts separately. `ElasticShard` is the exact limit, for the calls that use `run()`.
--   **When the requests come from many locations, use a smaller `maxRpsPerShard` than `maxRps`.** The callers then find a full shard earlier, and it refuses fewer requests. For example, with `maxRps: 400` and callers in two locations with similar traffic, use `maxRpsPerShard: 200`. The best number depends on where your traffic comes from, and a smaller number uses more shards.
-
--   **Use a `limit` of 50,000, and the same value in your code and in the Wrangler configuration.** It is not the request rate of a shard: the library converts `maxRpsPerShard` to units of `limit`. The library cannot read the Wrangler configuration, so it cannot find a difference.
+-   **Make each request idempotent, or set `idempotent` to `false`.** After an `.overloaded` error of the runtime, the request goes to another shard, and it is not certain that the first shard did nothing. With `false`, you get this error, and only a request that a shard rejected goes to another shard. Only a rejection then makes the group grow, so set `maxUnitsPerSecond` below the rate that overloads the Durable Object.
+-   Other errors fail the request, unless your `shouldRetry` option accepts them: `ingest.call(send, { shouldRetry })`. The next attempt goes to another shard.
+-   **Start with the same number for `maxUnitsPerSecond` of `WorkBudget` and for `maxUnitsPerSecondPerShard`:** the units per second that your handler can take, which are requests per second when you use no costs. The binding is not exact, so a shard can get more than `maxUnitsPerSecondPerShard`. The first request of each machine in a second can pass, and each Cloudflare location counts separately. `WorkBudget` counts all the calls that use `run()`.
+-   **When the requests come from many locations, use a smaller `maxUnitsPerSecondPerShard` than `maxUnitsPerSecond`.** The callers then find a full shard earlier, and it rejects fewer requests. For example, with `maxUnitsPerSecond: 400` and callers in two locations with similar traffic, use `maxUnitsPerSecondPerShard: 200`. The best number depends on where your traffic comes from, and a smaller number uses more shards.
+-   **Use a `limit` of 50,000, and the same value in your code and in the Wrangler configuration.** It is not the rate of a shard: the library converts `maxUnitsPerSecondPerShard` to it. The library cannot read the Wrangler configuration, so it cannot find a difference.
 -   **When more than one Worker calls the same group, give their bindings the same `namespace_id`.** They then share the counts.
 -   When your callers are in many regions, use one group for each region. Cloudflare locations do not share the counts of the binding. A Durable Object is placed near the caller that uses it first. Use `shardGetOptionsFn` to give a `locationHint`, and `jurisdiction` to keep the group in a jurisdiction.
--   **A shard that stores data must drain itself**, for example with an alarm, because it can get no new requests after the group shrinks. To find all the shards, check the indexes below `maxShards`, or let each shard register itself. The callback of `one()` gets the index as its second argument.
--   The callback of `one()` runs one time for each attempt, so it must create a stream argument again each time.
--   A handler can throw `ElasticRefusal` to send the request to another shard, as in the example. It must not have changed anything before that.
--   **Do not set `.overloaded` on the errors of your handler.** `ElasticShard.run()` deletes this property from each error that the handler throws, because the caller would read it as an overload of this shard, and send the request again. Throw `ElasticRefusal` to refuse a request, and use another property for an overload of something else.
+-   **A shard that stores data must drain itself**, for example with an alarm, because it can get no new requests after the group shrinks. To find all the shards, check the indexes below `maxShards`, or let each shard register itself. The callback of `call()` gets the index as its second argument.
+-   The callback of `call()` runs one time for each attempt, so it must create a stream argument again each time.
+-   **Call `work.reject()` before you change anything**, because the request goes to another shard. When another shard cannot solve the problem, such as an invalid argument, throw an error. `reject()` stops the handler with an exception, so do not call it inside a `try` block that ignores errors, or inside `ctx.blockConcurrencyWhile()`, which resets the Durable Object after an exception.
+-   **An `.overloaded` error that leaves your handler counts as an overload of this shard.** The group grows, and sends the request to another shard, unless `idempotent` is `false`. `WorkBudget` does not change the errors of the handler, and an error of another Durable Object that the handler calls can have this property. When only the other object is overloaded, more shards do not help, so catch the error and throw a new one: `throw new Error("The other object is busy", { cause: error })`.
+-   **The API of version 0.3.9 still works, but it is deprecated:** `one()`, `tryOne()`, `ElasticShard`, and the types and errors of these. Import them, and the `ElasticShardedDO` that you use with them, from `durable-utils/elastic-sharded-do`. Only the `maxRpsPerShard` option has a new name, `maxUnitsPerSecondPerShard`. The two APIs work together, so you can change the callers and the Durable Objects one at a time. With TypeScript, change the type of the RPC method first, because `call()` does not accept `ElasticReply`. The changelog has the new name of each one.
 -   **To use an existing Durable Object class**, add a new RPC method that wraps the old one, and deploy it before the first caller. The other callers of the old method do not change.
 
 ## Durable Objects Utilities
@@ -437,4 +480,4 @@ Each utility accepts only the functions that it uses, so a smaller object is als
 | `tryN`, `tryWhile` | `random`, `wait` |
 | `jitterBackoff`    | `random`         |
 | `ElasticShardedDO` | `now`, `random`  |
-| `ElasticShard`     | `now`            |
+| `WorkBudget`       | `now`            |
