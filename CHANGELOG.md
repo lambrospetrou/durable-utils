@@ -4,6 +4,8 @@
 
 -   Added `ElasticShardedDO` and `ElasticShard`, a group of Durable Objects that grows and shrinks with its traffic. It uses a rate limiting binding, so that requests are not sent to an overloaded Durable Object. Import them from `durable-utils/elastic-sharded-do`.
 -   Added `durable-utils/platform`, with one `Platform` interface and one `defaultPlatform` for all the utilities. Each utility accepts only the functions that it uses. `Platform` of `durable-utils/retries` still works and has the same functions, but it is deprecated.
+-   The package has only ES modules now. `require()` works in Node.js 20.19, 22.12, and later. Before, `require()` gave an empty object or an error.
+-   Fixed the types of the `durable-utils` root import for projects with the `nodenext` module resolution.
 
 ## 0.3.8 (2026-11-25)
 

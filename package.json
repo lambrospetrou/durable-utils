@@ -3,44 +3,37 @@
     "version": "0.3.8",
     "description": "Utilities for Cloudflare Durable Objects and Workers, including SQL migrations, sharding and retry utilities, and more.",
     "module": "index.esm.js",
-    "main": "index.js",
+    "main": "index.esm.js",
     "typings": "index.d.ts",
     "type": "module",
     "exports": {
         ".": {
             "types": "./index.d.ts",
-            "import": "./index.esm.js",
-            "require": "./index.js"
+            "default": "./index.esm.js"
         },
         "./do-sharding": {
             "types": "./do-sharding.d.ts",
-            "import": "./do-sharding.esm.js",
-            "require": "./do-sharding.js"
+            "default": "./do-sharding.esm.js"
         },
         "./do-utils": {
             "types": "./do-utils.d.ts",
-            "import": "./do-utils.esm.js",
-            "require": "./do-utils.js"
+            "default": "./do-utils.esm.js"
         },
         "./sql-migrations": {
             "types": "./sql-migrations.d.ts",
-            "import": "./sql-migrations.esm.js",
-            "require": "./sql-migrations.js"
+            "default": "./sql-migrations.esm.js"
         },
         "./platform": {
             "types": "./platform.d.ts",
-            "import": "./platform.esm.js",
-            "require": "./platform.js"
+            "default": "./platform.esm.js"
         },
         "./retries": {
             "types": "./retries.d.ts",
-            "import": "./retries.esm.js",
-            "require": "./retries.js"
+            "default": "./retries.esm.js"
         },
         "./elastic-sharded-do": {
             "types": "./elastic-sharded-do.d.ts",
-            "import": "./elastic-sharded-do.esm.js",
-            "require": "./elastic-sharded-do.js"
+            "default": "./elastic-sharded-do.esm.js"
         }
     },
     "scripts": {
@@ -48,8 +41,9 @@
         "gen:types": "tsc --emitDeclarationOnly",
         "prebuild": "npx shx rm -rf ./dist",
         "build": "node --experimental-modules ./tools/build.mjs",
+        "check:package": "node ./tools/check-package.mjs",
         "test": "vitest --run",
-        "release": "npm test && npm run build && npm run gen:types",
+        "release": "npm test && npm run build && npm run gen:types && npm run check:package",
         "prenpm:publish": "npm run release",
         "npm:publish": "npx shx rm -rf npm_dist && npx shx mkdir -p npm_dist && npx shx cp -r package.json README.md dist/* dist/experimental npm_dist/ && cd npm_dist && npm publish --access public",
         "npm:publish:dryrun": "npm run npm:publish -- --dry-run"
