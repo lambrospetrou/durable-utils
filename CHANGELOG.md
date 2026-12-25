@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (Unreleased)
+## 0.4.0 (2026-12-25)
 
 This version has a new API for `ElasticShardedDO`. The API of 0.3.9 still works, but it is deprecated, except for one option that has a new name.
 
