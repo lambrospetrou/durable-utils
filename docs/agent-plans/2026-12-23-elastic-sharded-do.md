@@ -226,8 +226,9 @@ loop:
              any other error                         -> throw it, unless `shouldRetry` accepts it
   then     refused, or hot = 2, or all indexes tried -> when width < maxShards:
                                                         first = width, width = min(2 × width, maxShards),
-                                                        tried = {}, hot = 0
-           hot = 4 at maxShards, or all indexes tried at maxShards, or sends = maxAttempts
+                                                        hot = 0
+           all new indexes tried at maxShards        -> first = 0
+           hot = 4 at maxShards, or all indexes from 0 tried at maxShards, or sends = maxAttempts
                                                      -> throw ElasticOverloadedError, or the error of this
                                                         send that `shouldRetry` accepted
 ```
@@ -235,6 +236,8 @@ loop:
 -   **After a growth, the request picks only from the new indexes.** Each second starts with half of the necessary
     width, so the lower half fills up first. A new pick from the lower half is then hot most of the time. It would
     double the width again with no need, or fail a request when the upper half has capacity (section 8).
+-   **At `maxShards`, the request uses the lower indexes again** when it tried all the new ones, and sends are left.
+    Otherwise, a group with a `maxShards` just above its width would refuse a request while it has free shards.
 -   **The pick is uniform** over the indexes that the request can use at that time.
 -   **The load is not even.** The lower half of the width runs at about the target rate, and the upper half gets the
     rest.

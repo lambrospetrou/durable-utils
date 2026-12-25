@@ -233,7 +233,8 @@ class RecentWidth {
     }
 
     startSecond(second: number): void {
-        if (second !== this.#second) {
+        // Each request of the isolate has its own clock, so a request can be in an earlier second than the one before it.
+        if (second > this.#second) {
             this.#second = second;
             this.#previous = this.#current;
             this.#current = 0;
@@ -356,12 +357,14 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
         // The request picks from the shards `first` to `width - 1`. It never picks the same shard again.
         let first = 0;
         const tried = new Set<ShardId>();
+        let untried = width;
         let hotPicks = 0;
         let sends = 0;
         let cause: unknown;
         while (true) {
-            const shard = pickShard(first, width, tried, this.#platform);
+            const shard = pickShard(first, untried, tried, this.#platform);
             tried.add(shard);
+            untried--;
 
             let refused = false;
             let failed = false;
@@ -393,17 +396,20 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
                 }
             }
 
-            const triedAll = tried.size >= width - first;
             const isLargest = width >= this.#maxShards;
-            if (!isLargest && (refused || triedAll || hotPicks >= HOT_PICKS_TO_GROW)) {
-                // The shards below the old width are hot or refuse, so only the new ones are useful.
+            if (!isLargest && (refused || untried === 0 || hotPicks >= HOT_PICKS_TO_GROW)) {
+                // The shards below the old width are probably hot or full, so the new ones are better.
                 first = width;
                 width = Math.min(width * 2, this.#maxShards);
-                tried.clear();
+                untried = width - first;
                 hotPicks = 0;
                 recent.needed(width);
+            } else if (untried === 0) {
+                // The group cannot grow, so the shards below the old width are the only ones that are left.
+                first = 0;
+                untried = width - tried.size;
             }
-            if (sends >= this.#maxAttempts || (isLargest && (triedAll || hotPicks >= MAX_HOT_PICKS))) {
+            if (sends >= this.#maxAttempts || (isLargest && (untried === 0 || hotPicks >= MAX_HOT_PICKS))) {
                 const message = `Shard group [${this.#shardGroupName}] is overloaded after ${sends} sends`;
                 // With an error that `shouldRetry` accepted, no shard is left, but the group is not overloaded.
                 return { ok: false, shard, error: failed ? cause : new ElasticOverloadedError(message, { cause }) };
@@ -434,17 +440,18 @@ export class ElasticShardedDO<T extends Rpc.DurableObjectBranded | undefined> {
     }
 }
 
-/** Picks a random shard from `first` to `width - 1` that is not in `tried`. All these shards have the same probability. */
+/** Picks one of the `untried` shards from `first` that are not in `tried`. All these shards have the same probability. */
 function pickShard(
     first: number,
-    width: number,
+    untried: number,
     tried: ReadonlySet<ShardId>,
     platform: Pick<ElasticPlatform, "random">,
 ): ShardId {
-    while (true) {
-        const shard = first + Math.floor(platform.random() * (width - first));
-        if (!tried.has(shard)) return shard;
+    let shard = first + Math.floor(platform.random() * untried);
+    for (const other of [...tried].sort((a, b) => a - b)) {
+        if (other >= first && other <= shard) shard++;
     }
+    return shard;
 }
 
 function currentSecond(platform: Pick<ElasticPlatform, "now">): number {
