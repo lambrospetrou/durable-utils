@@ -19,8 +19,19 @@ bindings = [
 	{ name = "RegionPlacerDO", class_name = "RegionPlacerDO" },
 
 	{ name = "CASPaxosDO", class_name = "CASPaxosDO" },
+
+	{ name = "ElasticDO", class_name = "ElasticDO" },
 ]
+
+[[ratelimits]]
+name = "ELASTIC_RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 50_000, period = 10 }
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SQLiteDO", "RegionPlacerDO", "CASPaxosDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ElasticDO"]

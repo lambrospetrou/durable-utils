@@ -31,6 +31,11 @@
             "types": "./retries.d.ts",
             "import": "./retries.esm.js",
             "require": "./retries.js"
+        },
+        "./elastic-sharded-do": {
+            "types": "./elastic-sharded-do.d.ts",
+            "import": "./elastic-sharded-do.esm.js",
+            "require": "./elastic-sharded-do.js"
         }
     },
     "scripts": {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+-   Added `ElasticShardedDO` and `ElasticShard`, a group of Durable Objects that grows and shrinks with its traffic. It uses a rate limiting binding, so that requests are not sent to an overloaded Durable Object. Import them from `durable-utils/elastic-sharded-do`.
+
 ## 0.3.8 (2026-11-25)
 
 -   Added the `Platform` interface and `defaultPlatform` to the retry utilities. `tryN`, `tryWhile` and `jitterBackoff` accept an optional `platform` to provide the source of randomness and time.

@@ -11,6 +11,7 @@ const sharedConfig = {
         "src/do-utils.ts",
         "src/retries.ts",
         "src/experimental/region-placer.ts",
+        "src/elastic-sharded-do.ts",
     ],
     bundle: true,
     // minify: true,
