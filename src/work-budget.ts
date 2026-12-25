@@ -3,7 +3,8 @@ import { assertPositiveInteger, currentSecond } from "./unit-counter.js";
 
 /**
  * The result of a request to a Durable Object that uses `WorkBudget`. The Durable Object returns it from its RPC method,
- * and `ElasticShardedDO.call()` returns it to the caller.
+ * and `ElasticShardedDO.call()` and `RateLimiter.call()` return it to the caller. For another service, the callback of
+ * `RateLimiter.call()` can make this result.
  *
  * With `ok: false`, the request was rejected, and no Durable Object applied it. So it is safe to send it again later.
  * A request that fails for another reason throws an error, as each RPC call does.
@@ -73,10 +74,10 @@ export interface WorkBudgetOptions {
      * Set it to what the handler can take. This limit counts all the requests, wherever they come from. The last request of
      * a second can use more units than are left, and the next seconds then have fewer units.
      *
-     * Start with the same number for the callers, which is `maxUnitsPerSecondPerShard` of `ElasticShardedDO`. When the
-     * requests come from many Cloudflare locations, a smaller number is better there, because each location counts its own
-     * requests only. The callers then stop earlier, and this Durable Object rejects fewer requests. For example, for a
-     * handler that can take 400 units per second:
+     * Start with the same number for the callers, which is `maxUnitsPerSecondPerShard` of `ElasticShardedDO`, or
+     * `maxUnitsPerSecond` of `RateLimiter`. When the requests come from many Cloudflare locations, a smaller number is
+     * better there, because each location counts its own requests only. The callers then stop earlier, and this Durable
+     * Object rejects fewer requests. For example, for a handler that can take 400 units per second:
      *
      * - Callers in one location: 400 here, and 400 for the callers.
      * - Callers in two locations with similar traffic: 400 here, and 200 for the callers.
@@ -90,7 +91,7 @@ export interface WorkBudgetOptions {
 }
 
 /**
- * Protects one Durable Object from too much work. Use it with `ElasticShardedDO` in the caller.
+ * Protects one Durable Object from too much work. Use it with `ElasticShardedDO` or `RateLimiter` in the caller.
  * Create one instance for each Durable Object instance. It keeps one counter in memory, and it uses no storage.
  */
 export class WorkBudget {

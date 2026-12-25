@@ -68,7 +68,8 @@ units of each shard. `WorkBudget` is a helper for the Durable Object class.
 
 ### 2.2 Out of scope
 
--   **Work with a key that must reach one shard.** Use `StaticShardedDO`.
+-   **Work with a key that must reach one shard.** Use `StaticShardedDO`, or `RateLimiter` for a limit (section
+    4.2.12).
 -   **Use without a rate limiting binding.** An isolate alone cannot know the rate of a shard.
 -   **Finding data that shards stored.** A shard above the width gets no new requests. When it holds data, the
     application must drain it, for example with an alarm (section 4.2.7).
@@ -77,7 +78,7 @@ units of each shard. `WorkBudget` is a helper for the Durable Object class.
 
 ## 3. Milestones
 
-1. **The classes.** `ElasticShardedDO` and `WorkBudget`, in the entries of section 4.2.9.
+1. **The classes.** `ElasticShardedDO`, `RateLimiter`, and `WorkBudget`, in the entries of section 4.2.9.
 2. **Production proof.** A deployed Worker shows that a group grows, shrinks, and protects its shards. Section 9 has the
    results of a synthetic load.
 
@@ -450,11 +451,12 @@ The README must give these rules:
 
 #### 4.2.9 Code layout and compatibility
 
--   `src/elastic-sharded-do.ts` has `ElasticShardedDO`, and `src/work-budget.ts` has `WorkBudget` and the types of the results. `src/unit-counter.ts` has the code that they
+-   `src/elastic-sharded-do.ts` has `ElasticShardedDO`, `src/rate-limiter.ts` has `RateLimiter`, and
+    `src/work-budget.ts` has `WorkBudget` and the types of the results. `src/unit-counter.ts` has the code that they
     share, and the package does not export it.
 -   `durable-utils/do-sharding` exports `ElasticShardedDO`, next to `StaticShardedDO`. `src/rate-limit.ts` is the entry
-    `durable-utils/rate-limit`, for `WorkBudget` and later utilities that limit the work of Durable
-    Objects. A bundler removes the classes that an application does not import.
+    `durable-utils/rate-limit`, for `RateLimiter`, `WorkBudget`, and later utilities that limit work. A bundler
+    removes the classes that an application does not import.
 -   No class of the new API crosses an RPC, so no code needs `instanceof`.
 -   The entry `durable-utils/elastic-sharded-do` of 0.3.9 stays, and it is the only one with the deprecated names. Each
     entry has its own copy of the classes. So `one()` throws an `ElasticOverloadedError` that is an instance of the class
@@ -489,6 +491,37 @@ The README must give these rules:
     2% to 9% of the requests needed one more send with 10 to 50 machines and a target rate of 400. With a target rate of
     50, it was 12% to 23%.
 
+#### 4.2.12 `RateLimiter`
+
+`RateLimiter` gives the same limit and the same costs to a request that must reach one target: one Durable Object, or
+another service. It uses the binding, but not the group.
+
+```ts
+export class RateLimiter {
+    constructor(options: {
+        maxUnitsPerSecond: number;
+        rateLimit: { binding: RateLimit; limit: number };
+        platform?: Pick<Platform, "now">;
+    });
+    /** Sends one request, when `key` has units left. It never waits, and never retries. */
+    call<R>(key: string, send: () => Promise<WorkResult<R>>): Promise<WorkResult<R>>;
+}
+```
+
+-   **The caller gives the key for each request.** The class knows nothing about the target. So each way to create a stub
+    works, one limiter can serve many targets, and one target can have independent limits with more than one key.
+-   **The caller must make the key unique**, because all the limiters with one `namespace_id` share the count of a key.
+    An empty key, or a value that is not a string, is an error. Otherwise all the requests with a missing key would share
+    one count. The keys of a group start with the ID of a Durable Object, so they are different from normal keys.
+-   **The callback has no argument**, because the caller already knows the target. For a Durable Object, it returns the
+    result of `WorkBudget.run()`. For another service, it makes the result, with the cost that the service reported.
+-   **Without `WorkBudget`, only the binding limits the rate**, so the limit is approximate. `WorkBudget` counts in the
+    memory of one instance. It is exact in a Durable Object, and not in a Worker, which has many isolates.
+-   **A request is sent one time at most.** After a rejection, the target did not apply it. All the errors come from the
+    callback, unchanged.
+-   **The class does not use `ElasticShardedDO`.** A group keeps its recent width in the isolate, for at most 1,000
+    groups. One group for each tenant would remove the widths of the groups that need them.
+
 ### 4.3 Open questions
 
 #### 4.3.1 How many machines run a Worker in one location?
@@ -514,6 +547,9 @@ measure with the traffic of an application.
 | The caller gives an estimate of the cost before the send                  | The caller usually does not know it, and `cost` then has two meanings. In the simulation of section 8, an exact estimate changed the shards only with a round trip of 200 ms (32 and not 64), and removed about one question for each request.                               |
 | Only the caller counts the cost, after the reply                          | The shard then accepts too much work. In a prototype, the p99 latency was 2.4 s, and 75 ms when the shard counts too (section 8).                                                                                                                                            |
 | The shard forgets the units above its limit when the second ends          | With 1% of the requests at 1,000 units and a limit of 500, only 43.5% of the requests finished in the 11 s after the start of the measurement in a prototype.                                                                                                                |
+| `ElasticShardedDO` with `maxShards` 1 for one Durable Object              | The object must have the name `${shardGroupName}-0`, and each one uses an entry of the recent widths.                                                                                                                                                                        |
+| `RateLimiter` with a Durable Object ID, or a namespace and a name         | Then it cannot limit another service, and one Durable Object cannot have independent limits.                                                                                                                                                                                 |
+| `RateLimiter` with a stub, and a callback that gets the stub              | The caller writes the stub two times, and it looks as if the callback could get another one.                                                                                                                                                                                 |
 | An overload error for the caller, and two methods that throw or return it | The same rejection then has two forms, and the caller must know which method uses which one. An overload is a normal answer of a rate limiter.                                                                                                                               |
 | A wrapper that has the methods of the stub                                | The types of generic RPC methods are lost, and TypeScript fails with "excessively deep" types.                                                                                                                                                                               |
 | The name `maxComputeUnits`                                                | It does not say that the value is a rate, and a unit is not always CPU work.                                                                                                                                                                                                 |
