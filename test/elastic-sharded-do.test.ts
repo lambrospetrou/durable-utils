@@ -312,6 +312,23 @@ describe("ElasticShardedDO", () => {
         expect(new Set(accepted.sent).size).toBe(3);
     });
 
+    it("should use the lower shards again when the group cannot grow and the new shards refuse", async () => {
+        // Each request can use shards 1 to 3 when the shards 0 and 4 refuse it.
+        const { doer } = makeDoer((shard) => (shard % 4 === 0 ? { ok: false } : { ok: true, value: "a" }));
+        for (let i = 0; i < 100; i++) {
+            expect(await makeGroup({ minShards: 4, maxShards: 5 }).tryOne(doer)).toMatchObject({ ok: true });
+        }
+    });
+
+    it("should pick each shard one time when random() always returns the same number", async () => {
+        for (const random of [0, 0.5, 1 - Number.EPSILON]) {
+            const { sent, doer } = makeDoer(() => ({ ok: false }));
+            const platform = { now: () => T0, random: () => random };
+            await makeGroup({ minShards: 2, maxShards: 5, maxAttempts: 10, platform }).tryOne(doer);
+            expect([...sent].sort()).toEqual([0, 1, 2, 3, 4]);
+        }
+    });
+
     it("should not send again when only hot shards are left after a refusal", async () => {
         const { sent, doer } = makeDoer(throwOverloaded);
         const { rateLimit } = makeRateLimit(() => sent.length > 0);
@@ -319,6 +336,22 @@ describe("ElasticShardedDO", () => {
         expect(result).toMatchObject({ ok: false, error: { name: "ElasticOverloadedError" } });
         expect(result).toMatchObject({ error: { cause: { message: "Durable Object is overloaded." } } });
         expect(sent.length).toBe(1);
+    });
+
+    it("should not shrink when requests with different clocks alternate", async () => {
+        const platform = makePlatform();
+        const hot = makeRateLimit((shard) => shard < 16);
+        const { doer } = makeDoer();
+        const options = { shardGroupName: crypto.randomUUID(), platform };
+        const group = makeGroup({ ...options, rateLimit: hot.rateLimit });
+        while (group.width < 32) await group.one(doer);
+        const quiet = makeGroup(options);
+        for (let i = 0; i < 10; i++) {
+            platform.ms = T0 + (i % 2) * 1_000;
+            await quiet.one(doer);
+        }
+        // Only the one new second makes the group shrink.
+        expect(quiet.width).toBe(32);
     });
 
     it("should not send a request again to a shard that refused it", async () => {
