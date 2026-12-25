@@ -8,6 +8,7 @@ import {
     AcceptResult,
     BallotNumber,
 } from "../src/experimental/consensus/caspaxos";
+import { ElasticRefusal, ElasticReply, ElasticShard } from "../src/elastic-sharded-do";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
 export class SQLiteDO extends DurableObject {
@@ -51,6 +52,48 @@ export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode
         extra?: any,
     ): Promise<AcceptResult> {
         return await this.acceptorClient.accept(key, ballot, value, promise, extra);
+    }
+}
+
+export class ElasticDO extends DurableObject<Env> {
+    #busy = false;
+    #handled = 0;
+    #shard = new ElasticShard({ maxRps: 1_000 });
+
+    setBusy(busy: boolean) {
+        this.#busy = busy;
+    }
+
+    handled() {
+        return this.#handled;
+    }
+
+    async echo(value: string): Promise<ElasticReply<string>> {
+        return this.#shard.run(() => {
+            if (this.#busy) throw new ElasticRefusal("not now");
+            this.#handled++;
+            return value;
+        });
+    }
+
+    async fail(): Promise<ElasticReply<string>> {
+        return this.#shard.run(async () => {
+            this.#handled++;
+            throw new Error("handler failed");
+        });
+    }
+
+    /** The handler calls another Durable Object, and that one is overloaded. */
+    async callOverloaded(): Promise<ElasticReply<string>> {
+        return this.#shard.run(async () => {
+            this.#handled++;
+            return await this.env.ElasticDO.getByName("nested").throwOverloaded();
+        });
+    }
+
+    /** Fails in the same way as a call that the runtime rejects: an error with `.overloaded`, and no reply. */
+    async throwOverloaded(): Promise<string> {
+        throw Object.assign(new Error("Durable Object is overloaded."), { overloaded: true });
     }
 }
 

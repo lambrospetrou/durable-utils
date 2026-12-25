@@ -1,44 +1,16 @@
-/**
- * Provides the sources of randomness and time that the retry utilities use.
- * Give a custom implementation to control these, for example to make tests deterministic.
- */
-export interface Platform {
-    /**
-     * @returns A number in the range [0, 1), with the same contract as `Math.random()`.
-     */
-    random(): number;
+import { defaultPlatform, type Platform as SharedPlatform } from "./platform.js";
 
-    /**
-     * @param ms Number of milliseconds to wait.
-     * @param options.signal If given, the wait should stop early and reject with `signal.reason` when the signal aborts.
-     * @returns A promise that resolves after `ms` milliseconds.
-     */
-    wait(ms: number, options?: { signal?: AbortSignal }): Promise<void>;
-}
+export { defaultPlatform };
 
 /**
- * The default `Platform` that uses `Math.random()` and `setTimeout()`.
+ * The functions of the shared `Platform` that the retry utilities use.
  */
-export const defaultPlatform: Platform = {
-    random: () => Math.random(),
-    wait: (ms: number, options?: { signal?: AbortSignal }) =>
-        new Promise<void>((resolve, reject) => {
-            const signal = options?.signal;
-            if (signal?.aborted) {
-                reject(signal.reason);
-                return;
-            }
-            const onAbort = () => {
-                clearTimeout(timer);
-                reject(signal!.reason);
-            };
-            const timer = setTimeout(() => {
-                signal?.removeEventListener("abort", onAbort);
-                resolve();
-            }, ms);
-            signal?.addEventListener("abort", onAbort, { once: true });
-        }),
-};
+export type RetryPlatform = Pick<SharedPlatform, "random" | "wait">;
+
+/**
+ * @deprecated Use `RetryPlatform`, or the full `Platform` of `durable-utils/platform`.
+ */
+export type Platform = RetryPlatform;
 
 /**
  * Returns the number of milliseconds to wait before retrying a request.
@@ -53,7 +25,7 @@ export function jitterBackoff(
     attempt: number,
     baseDelayMs: number,
     maxDelayMs: number,
-    platform: Pick<Platform, "random"> = defaultPlatform,
+    platform: Pick<RetryPlatform, "random"> = defaultPlatform,
 ): number {
     const attemptUpperBoundMs = Math.min(2 ** attempt * baseDelayMs, maxDelayMs);
     return Math.floor(platform.random() * attemptUpperBoundMs);
@@ -84,7 +56,7 @@ export type TryNOptions = {
     /**
      * The sources of randomness and time. Defaults to `defaultPlatform`.
      */
-    platform?: Platform;
+    platform?: RetryPlatform;
 
     /**
      * If given, stops the retries when the signal aborts.
