@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
 import { ShardedReducerDO, type ShardedReducerDOOptions } from "../src/do-reducer";
-import { shardForKey } from "../src/shard-hash";
+import { parentShard, shardForKey } from "../src/shard-routing";
 import { reduceLogsLocally, type RequestLog } from "./reducer-api-usage";
 
 type Options = Partial<Omit<ShardedReducerDOOptions, "ingest">> & {
@@ -56,23 +56,54 @@ describe.concurrent("ShardedReducerDO", () => {
         expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
     });
 
-    it("should send the deltas of the shards from 16 through the relays", async ({ expect }) => {
-        const o = options({ ingest: { minShards: 64, maxShards: 64 } });
-        const group = new ShardedReducerDO(env.CounterReducerDO, o);
+    it("should limit the hops, and the senders of each shard, for all sizes of a group", ({ expect }) => {
+        for (const [size, maxHops, maxSenders] of [
+            [1, 1, 0],
+            [16, 1, 0],
+            [17, 2, 1],
+            [32, 2, 1],
+            [128, 2, 7],
+            [256, 2, 15],
+            [1_024, 3, 18],
+        ]) {
+            const senders = new Map<number | undefined, number>();
+            let mostHops = 0;
+            for (let shard = 0; shard < size; shard++) {
+                const parent = parentShard(shard);
+                senders.set(parent, (senders.get(parent) ?? 0) + 1);
+                let hops = 1;
+                for (let from = shard, to = parent; to !== undefined; from = to, to = parentShard(to)) {
+                    // So there is no loop, and the parent is never above the size of the group.
+                    expect(to).toBeLessThan(from);
+                    hops++;
+                }
+                mostHops = Math.max(mostHops, hops);
+            }
+            expect(senders.get(undefined)).toBe(Math.min(size, 16));
+            senders.delete(undefined);
+            expect([size, mostHops, Math.max(0, ...senders.values())]).toEqual([size, maxHops, maxSenders]);
+        }
+    });
+
+    it("should merge the deltas of a large group in its own shards", async ({ expect }) => {
+        const group = counter({ ingest: { minShards: 1_024 } });
         const shards = new Set<number>();
         await Promise.all(
-            Array.from({ length: 200 }, async () => {
+            Array.from({ length: 150 }, async () => {
                 const result = await group.send([{ key: "hot", value: 1 }]);
                 expect(result.ok).toBe(true);
                 shards.add(result.shard);
             }),
         );
-        await until(async () => expect(await group.get("hot")).toBe(200));
-
-        for (const shard of [...shards].filter((shard) => shard >= 16)) {
-            const relay = env.CounterReducerDO.getByName(`${o.shardGroupName}-relay-${shard % 16}`);
-            expect((await relay.calls()).merge).toBeGreaterThan(0);
-            expect(await relay.storedDeltas()).toEqual([]);
+        // Some of the deltas need 3 hops.
+        expect(Math.max(...shards)).toBeGreaterThan(256);
+        await until(async () => expect(await group.get("hot")).toBe(150));
+        for (const shard of shards) {
+            expect(await group.ingest.stub(shard).storedDeltas()).toEqual([]);
+            const parent = parentShard(shard);
+            if (parent !== undefined) {
+                expect((await group.ingest.stub(parent).calls()).merge).toBeGreaterThan(0);
+            }
         }
     });
 

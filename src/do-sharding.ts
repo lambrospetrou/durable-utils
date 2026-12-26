@@ -1,6 +1,6 @@
 import { stubByName } from "./do-utils";
 import { tryWhile } from "./retries";
-import { shardForKey } from "./shard-hash.js";
+import { shardForKey } from "./shard-routing.js";
 
 export {
     type ElasticPlatform,

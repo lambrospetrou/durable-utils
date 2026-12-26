@@ -1,7 +1,7 @@
 import { ElasticShardedDO, type ElasticResult, type ElasticShardedDOOptions } from "./elastic-sharded-do.js";
 import { StaticShardedDO, type TryOneOptions } from "./do-sharding.js";
 import { stubByName } from "./do-utils";
-import { shardForKey } from "./shard-hash.js";
+import { parentShard, shardForKey } from "./shard-routing.js";
 import { assertPositiveInteger } from "./unit-counter.js";
 import { WorkBudget, type WorkResult } from "./work-budget.js";
 
@@ -12,9 +12,9 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  *
  * ```text
  * send() ──> ingest-0..W   ElasticShardedDO: any shard takes any write, and W follows the traffic
- *               │ alarm      one delta for each key
- *               ├──────────> root-0..R-1   StaticShardedDO: hash(key) % R, has the value <── get()
- *               └> relay-0..15 ──> root    only for the ingest shards from 16
+ *             │  ↑ │ alarm   one delta for each key
+ *             │  └─┘         the shards from 16 send to a shard with a smaller number, which merges the deltas
+ *             └──────────> root-0..R-1   StaticShardedDO: hash(key) % R, has the value <── get()
  * ```
  *
  * An ingest shard only has deltas that are on their way to a root. So the number of ingest shards can change at any time,
@@ -23,14 +23,13 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  * - The reducer must be pure, associative, and commutative, because the deltas arrive in any order and grouping.
  * - A root can apply a delta two times, when a call fails after the root applied it. Use an idempotent reducer, such as
  *   max or set union, when this is not acceptable.
- * - A read is behind the writes by about one `flushIntervalMs`, or two when the group has more than 16 ingest shards.
+ * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop up to 16 ingest shards, 2 up to 256, and
+ *   3 up to 4,096.
+ * - With up to 1,024 ingest shards, at most 18 of them send to the same ingest shard, and 16 to the same root. Each one sends
+ *   one call in each flush interval, or more when more than `maxKeysPerBatch` keys wait. These calls do not count as units
+ *   of `maxUnitsPerSecond`.
  */
 
-/**
- * The first 16 ingest shards send to the roots. The other ones send to one of 16 relays. So a root gets at most 32 calls in
- * each flush interval, for any number of ingest shards. With 1,024 of them, a relay gets 63 calls.
- */
-const NUM_RELAYS = 16;
 /** The longest wait before the next send to a Durable Object that fails. */
 const MAX_BACKOFF_MS = 10_000;
 
@@ -40,8 +39,8 @@ export interface ReducerRoute {
     numRootShards: number;
     flushIntervalMs: number;
     locationHint?: DurableObjectLocationHint;
-    /** The relay that gets all the deltas. Without it, each delta goes to the root of its key. */
-    relay?: number;
+    /** The number of the ingest shard that gets the message. */
+    shard: number;
 }
 
 export interface ReducerWrite<Input> {
@@ -55,7 +54,7 @@ export interface ReducerIngestMessage<Input> {
 }
 
 export interface ReducerMergeMessage<Delta> {
-    /** Only a relay gets a route. A root keeps the deltas. */
+    /** Only an ingest shard gets a route. A root keeps the deltas. */
     route?: ReducerRoute;
     deltas: [key: string, delta: Delta][];
 }
@@ -101,12 +100,12 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
     durability?: "storage" | "memory";
 
     /**
-     * An ingest shard rejects writes, and a relay rejects deltas, while this number of keys wait. So an outage of a root
+     * An ingest shard rejects writes, and the deltas of other shards, while this number of keys wait. So an outage of a root
      * reaches the callers, and does not use all the memory. Defaults to 10,000.
      */
     maxPendingKeys?: number;
 
-    /** The largest number of keys in one call to a relay or a root. Defaults to 500. */
+    /** The largest number of keys in one call to another shard. Defaults to 500. */
     maxKeysPerBatch?: number;
 
     /** The prefix of the storage keys. Defaults to `__du_reducer:`. */
@@ -222,7 +221,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         return this.#ctx.storage.kv.delete(this.#stateKey(key));
     }
 
-    /** Sends the deltas to the relay or the roots. Call it from `alarm()`. */
+    /** Sends the deltas to the parent shard or the roots. Call it from `alarm()`. */
     async alarm(): Promise<void> {
         this.#alarmAt = Infinity;
         this.#load();
@@ -233,13 +232,14 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
 
         // Everything up to the first `await` sees the same pending deltas. Later writes are for the next flush.
         const now = Date.now();
+        const parent = parentShard(route.shard);
         const batches = new Map<string, Map<string, Delta>>();
         let isBatchFull = false;
         for (const [key, delta] of this.#pending) {
             const target =
-                route.relay === undefined
+                parent === undefined
                     ? `${route.group}-root-${shardForKey(key, route.numRootShards)}`
-                    : `${route.group}-relay-${route.relay}`;
+                    : `${route.group}-ingest-${parent}`;
             if ((this.#failing.get(target)?.retryAt ?? 0) > now) {
                 continue;
             }
@@ -257,7 +257,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
         }
 
-        await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, target, batch)));
+        await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, parent, target, batch)));
 
         // The writes that arrived during the flush have set an alarm. The rest of the deltas need one here.
         const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
@@ -268,10 +268,14 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     }
 
     /** Sends one batch. The deltas go back to `#pending` when the call fails. */
-    async #send(route: ReducerRoute, target: string, batch: Map<string, Delta>): Promise<void> {
+    async #send(
+        route: ReducerRoute,
+        parent: number | undefined,
+        target: string,
+        batch: Map<string, Delta>,
+    ): Promise<void> {
         let isDelivered = false;
         try {
-            const { relay, ...rootRoute } = route;
             const { locationHint } = route;
             const stub = stubByName(this.#namespace, target, { locationHint }) as unknown as ShardedReducerDOTarget<
                 Input,
@@ -279,7 +283,10 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 State
             >;
             // The runtime retries a call that did not reach the Durable Object. After another error, the next alarm retries.
-            await stub.reduceMerge({ route: relay === undefined ? undefined : rootRoute, deltas: [...batch] });
+            await stub.reduceMerge({
+                route: parent === undefined ? undefined : { ...route, shard: parent },
+                deltas: [...batch],
+            });
             isDelivered = true;
             this.#failing.delete(target);
         } catch (error) {
@@ -423,7 +430,7 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
     readonly ingest: ElasticShardedDO<T>;
     /** The shards that have the values. The partition key is the key of the value. */
     readonly roots: StaticShardedDO<T>;
-    #route: ReducerRoute;
+    #route: Omit<ReducerRoute, "shard">;
 
     constructor(namespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
         const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest } = options;
@@ -457,9 +464,8 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
      */
     async send(writes: ReducerWrite<Input>[], options?: TryOneOptions): Promise<ElasticResult<void>> {
         return await this.ingest.call((stub, shard) => {
-            const relay = shard < NUM_RELAYS ? undefined : shard % NUM_RELAYS;
             const target = stub as unknown as ShardedReducerDOTarget<Input, unknown, State>;
-            return target.reduceIngest({ route: { ...this.#route, relay }, writes });
+            return target.reduceIngest({ route: { ...this.#route, shard }, writes });
         }, options);
     }
 
