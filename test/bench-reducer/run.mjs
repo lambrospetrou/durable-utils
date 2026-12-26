@@ -1,10 +1,9 @@
-// Runs one scenario on each layout, at the same time, and prints one JSON line for each run. See README.md.
-//   BENCH_URL=... BENCH_TOKEN=... node run.mjs <units per second> <writes per send> [seconds] [maxShards] [layouts]
+// Runs one scenario, and prints one JSON line. See README.md.
+//   BENCH_URL=... BENCH_TOKEN=... node run.mjs <writes per second> <writes per send> [seconds] [maxShards]
 import { randomUUID } from "node:crypto";
 
-const { BENCH_URL, BENCH_TOKEN, MIN_SHARDS = "0", BURN = "0", MERGES = "0", ROOT_BURN = "0" } = process.env;
-const [units, batch, seconds = "20", maxShards = "0", layouts = "levels,elastic-layer,pinned-layer"] =
-    process.argv.slice(2);
+const { BENCH_URL, BENCH_TOKEN, MIN_SHARDS = "0", BURN = "0", ROOT_BURN = "0" } = process.env;
+const [units, batch, seconds = "20", maxShards = "0"] = process.argv.slice(2);
 const KEYS = 20;
 const SENDS_PER_CALLER = 40;
 const WARM_UP_SECONDS = Math.min(8, Math.floor(seconds / 2));
@@ -34,20 +33,9 @@ function percentiles(pairs) {
 
 const sum = (items, name) => items.reduce((total, item) => total + item[name], 0);
 
-async function run(name) {
-    // For example `elastic-layer:16:100:4:128`: `minShards`, `maxUnitsPerSecondPerShard`, `maxAttempts`, and `maxShards` of the merge group.
-    // `pinned-retry:8` has 8 senders for each merge shard.
-    const [layout, ...numbers] = name.split(":");
-    const [mergeMin, mergeUnits, mergeAttempts, mergeMax] = numbers.map(Number);
-    const mergeGroup = JSON.stringify({
-        minShards: mergeMin,
-        maxUnitsPerSecondPerShard: mergeUnits,
-        maxAttempts: mergeAttempts,
-        maxShards: mergeMax,
-        sendersPerMergeShard: layout.startsWith("pinned") ? mergeMin : undefined,
-    });
-    const group = `${layout}-B${BURN}-R${MERGES}-T${ROOT_BURN}-${randomUUID()}`;
-    const params = { group, minShards: MIN_SHARDS, maxShards, layout, mergeGroup };
+async function run() {
+    const group = `B${BURN}-T${ROOT_BURN}-${randomUUID()}`;
+    const params = { group, minShards: MIN_SHARDS, maxShards };
     const callers = Math.max(4, Math.ceil(units / batch / SENDS_PER_CALLER));
     const startAt = Date.now() + 3_000;
     const load = { ...params, sends: units / batch / callers, batch, seconds, keys: KEYS, startAt };
@@ -73,7 +61,6 @@ async function run(name) {
     const all = [...ingest, ...merge];
     const requests = sum(replies, "attempts") + sum(all, "merges") + sum(all, "rejectedMerges") + root.merges;
     return {
-        layout: name,
         units: Number(units),
         batch: Number(batch),
         ingestShards: ingest.length,
@@ -124,4 +111,4 @@ async function run(name) {
     };
 }
 
-await Promise.all(layouts.split(",").map(async (layout) => console.log(JSON.stringify(await run(layout)))));
+console.log(JSON.stringify(await run()));

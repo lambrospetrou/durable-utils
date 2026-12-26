@@ -5,7 +5,6 @@ import {
     ShardedReducerDO,
     ShardedReducerDOPeer,
     type ReducerIngestMessage,
-    type ReducerLayout,
     type ReducerMergeMessage,
 } from "../../src/do-reducer";
 
@@ -72,11 +71,11 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         hot: 0,
     };
     #second = { id: 0, merges: 0 };
-    /** From the name of the group: `B<blocks for each merge>-R<merges per second, or 0>-T<blocks for each merge in a root>-`. */
-    #cost = /B(\d+)-R(\d+)-T(\d+)-/
+    /** From the name of the group: `B<blocks for each merge>-T<blocks for each merge in a root>-`. */
+    #cost = /B(\d+)-T(\d+)-/
         .exec(this.ctx.id.name ?? "")
         ?.slice(1)
-        .map(Number) ?? [0, 0, 0];
+        .map(Number) ?? [0, 0];
     #keepAlive?: ReturnType<typeof setTimeout>;
     #keys = new Set<string>();
 
@@ -102,8 +101,6 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
             },
         },
         maxUnitsPerSecond: MAX_UNITS_PER_SECOND,
-        // `R` merges per second use all the units.
-        unitsPerMerge: MAX_UNITS_PER_SECOND / (this.#cost[1] || MAX_UNITS_PER_SECOND),
         rateLimit: {
             binding: {
                 limit: async (options) => {
@@ -136,7 +133,7 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         if (id !== this.#second.id) this.#second = { id, merges: 0 };
         this.#stats.peakMergesPerSecond = Math.max(this.#stats.peakMergesPerSecond, ++this.#second.merges);
         const result = await this.#peer.merge(msg);
-        if (result.ok) burn(this.#cost[msg.route ? 0 : 2]!);
+        if (result.ok) burn(this.#cost[msg.route ? 0 : 1]!);
         if (result.ok) this.#stats.merges++;
         else this.#stats.rejectedMerges++;
         return result;
@@ -247,7 +244,7 @@ async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
     const ingest = await read("ingest", (params.get("shards") || "0").split(",").map(Number));
     const merge = [];
     // All the shards below the width of the group have merges, so 8 empty ones are the end.
-    for (let id = 0; params.get("layout") !== "levels" && id < 256; id += 8) {
+    for (let id = 0; id < 256; id += 8) {
         const next = await read(
             "merge",
             Array.from({ length: 8 }, (_, i) => id + i),
@@ -273,8 +270,6 @@ export default {
         const name = params.get("group") ?? "";
         const group = new ShardedReducerDO<BenchReducerDO>(env.REDUCER, {
             shardGroupName: name,
-            layout: params.get("layout") as ReducerLayout,
-            mergeGroup: JSON.parse(params.get("mergeGroup") || "{}"),
             ingest: {
                 maxUnitsPerSecondPerShard: MAX_UNITS_PER_SECOND,
                 minShards: Number(params.get("minShards")) || undefined,

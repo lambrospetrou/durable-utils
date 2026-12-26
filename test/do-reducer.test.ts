@@ -2,7 +2,7 @@ import { runDurableObjectAlarm } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
 import { ShardedReducerDO, type ShardedReducerDOOptions } from "../src/do-reducer";
-import { numShardsBelow, shardForKey } from "../src/shard-routing";
+import { shardForKey } from "../src/shard-routing";
 import { reduceLogsLocally, type RequestLog } from "./reducer-api-usage";
 
 type Options = Partial<Omit<ShardedReducerDOOptions, "ingest">> & {
@@ -59,106 +59,61 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
     });
 
-    it("should send the deltas of each shard to a lower level", ({ expect }) => {
-        expect([0, 15, 16, 255, 256, 1_023, 4_095, 4_096].map(numShardsBelow)).toEqual([
-            0, 0, 16, 16, 256, 256, 256, 4_096,
-        ]);
-    });
+    /** The merges that the shards got, from the first number to the one before the last number. */
+    const merges = async (group: string, kind: string, first: number, last: number) => {
+        const stubs = Array.from({ length: last - first }, (_, i) =>
+            env.CounterReducerDO.getByName(`${group}-${kind}-${first + i}`),
+        );
+        return (await Promise.all(stubs.map((stub) => stub.calls()))).reduce((n, { merge }) => n + merge, 0);
+    };
 
-    it("should merge the deltas of a large group in its own shards", async ({ expect }) => {
-        // This starts about 300 Durable Objects, so it is slow on a busy machine.
-        const group = counter({ ingest: { minShards: 1_024 } });
-        const shards = new Set<number>();
+    it("should merge the deltas of a large group in the merge shards", async ({ expect }) => {
+        const o = options({ ingest: { minShards: 1_024 } });
+        const group = new ShardedReducerDO(env.CounterReducerDO, o);
         await Promise.all(
-            Array.from({ length: 150 }, async () => {
-                const result = await group.send([{ key: "hot", value: 1 }]);
-                expect(result.ok).toBe(true);
-                shards.add(result.shard);
+            Array.from({ length: 50 }, async () => {
+                expect((await group.send([{ key: "hot", value: 1 }])).ok).toBe(true);
             }),
         );
-        await until(async () => expect(await group.get("hot")).toBe(150), 15_000);
-        const highest = [...shards].filter((shard) => shard >= 256);
-        expect(highest.length).toBeGreaterThan(0);
-        for (const shard of highest) {
-            expect(await group.ingest.stub(shard).storedDeltas()).toEqual([]);
-            expect((await group.ingest.stub(shard).calls()).merge).toBe(0);
-        }
-        const lowest = await Promise.all(Array.from({ length: 16 }, (_, shard) => group.ingest.stub(shard).calls()));
-        expect(lowest.reduce((sum, { merge }) => sum + merge, 0)).toBeGreaterThan(0);
+        await until(async () => expect(await group.get("hot")).toBe(50), 15_000);
+        expect(await merges(o.shardGroupName, "merge", 0, 16)).toBeGreaterThan(0);
+        expect(await merges(o.shardGroupName, "ingest", 0, 16)).toBe(0);
     });
 
-    it.for(["elastic-layer", "pinned-layer"] as const)(
-        "should merge the deltas of a large group with `%s`",
-        async (layout, { expect }) => {
-            const o = options({ ingest: { minShards: 1_024 }, layout });
-            const group = new ShardedReducerDO(env.CounterReducerDO, o);
-            await Promise.all(
-                Array.from({ length: 50 }, async () => {
-                    expect((await group.send([{ key: "hot", value: 1 }])).ok).toBe(true);
-                }),
-            );
-            await until(async () => expect(await group.get("hot")).toBe(50), 15_000);
-            const merges = async (kind: string, count: number) => {
-                const stubs = Array.from({ length: count }, (_, i) =>
-                    env.CounterReducerDO.getByName(`${o.shardGroupName}-${kind}-${i}`),
-                );
-                return (await Promise.all(stubs.map((stub) => stub.calls()))).reduce((n, { merge }) => n + merge, 0);
-            };
-            expect(await merges("merge", 32)).toBeGreaterThan(0);
-            expect(await merges("ingest", 16)).toBe(0);
-        },
-    );
-
-    it("should use the units of the lower shards for the calls between the shards", async ({ expect }) => {
-        const callerKeys: string[] = [];
-        const limit = (options: RateLimitOptions) => {
-            callerKeys.push(options.key);
-            return env.ELASTIC_RATE_LIMITER.limit(options);
-        };
-        const o = options({ ingest: { rateLimit: { binding: { limit }, limit: 50_000 } } });
-        const group = new ShardedReducerDO(env.CounterReducerDO, o);
-        const sender = group.ingest.stub(16);
-        const lowest = Array.from({ length: 16 }, (_, shard) => shard);
-        const merges = async () =>
-            (await Promise.all(lowest.map((shard) => group.ingest.stub(shard).calls()))).reduce(
-                (n, { merge }) => n + merge,
-                0,
-            );
-        const route = {
-            group: o.shardGroupName,
-            numRootShards: 1,
-            flushIntervalMs: 20,
-            maxUnitsPerSecondPerShard: 1_000,
-        };
-        const send = (key: string, shard: number, count: number) =>
-            group.ingest.stub(shard).reduceIngest({
-                route: { ...route, shard },
+    /** A client that picks the Durable Object that gets the writes. */
+    const direct = (name: string) => ({
+        send: (shard: string, viaMergeShard: boolean, key: string, count: number) =>
+            env.CounterReducerDO.getByName(`${name}-${shard}`).reduceIngest({
+                route: { group: name, numRootShards: 1, flushIntervalMs: 20, viaMergeShard },
                 writes: Array.from({ length: count }, () => ({ key, value: 1 })),
-            });
+            }),
+        get: (key: string) => env.CounterReducerDO.getByName(`${name}-root-0`).reduceGet(key),
+    });
 
-        // The binding says that the callers used all the units.
+    it("should not call the merge shards that are hot in the rate limiting binding", async ({ expect }) => {
+        const { shardGroupName: name } = options();
+        const { send, get } = direct(name);
+        const sender = env.CounterReducerDO.getByName(`${name}-ingest-16`);
         await sender.configure({ isLimiterFull: true });
-        await send("a", 16, 1);
+        await send("ingest-16", true, "a", 1);
         await until(async () => expect((await sender.limiterKeys()).length).toBeGreaterThan(16));
-        expect(await merges()).toBe(0);
+        expect(await merges(name, "merge", 0, 32)).toBe(0);
         expect(await sender.storedDeltas()).toEqual([["a", 1]]);
         await sender.configure({});
-        await until(async () => expect(await group.get("a")).toBe(1));
+        await until(async () => expect(await get("a")).toBe(1));
+    });
 
-        // The keys are the same as the keys of the callers: `<group>/<shard>/<second>`.
-        await group.send([{ key: "c", value: 1 }]);
-        const [groupId] = callerKeys[0]!.split("/");
-        const targets = (await sender.limiterKeys()).map((key) => key.split("/").slice(0, 2).join("/"));
-        expect(lowest.map((shard) => `${groupId}/${shard}`)).toEqual(expect.arrayContaining([...new Set(targets)]));
-
-        // Only the shards of the lowest level know that they used all their units.
-        await Promise.all(lowest.map((shard) => send("b", shard, 4_000)));
-        const before = await merges();
-        await send("a", 16, 1);
-        // One send, and the ones after it because the shards reject it.
-        await until(async () => expect(await merges()).toBeGreaterThan(before + 3));
-        await until(async () => expect(await group.get("a")).toBe(2), 10_000);
-        expect(await group.get("b")).toBe(16 * 4_000);
+    it("should use more merge shards when the first ones have no units left", async ({ expect }) => {
+        const { shardGroupName: name } = options();
+        const { send, get } = direct(name);
+        const first = Array.from({ length: 16 }, (_, shard) => shard);
+        await Promise.all(first.map((shard) => send(`merge-${shard}`, false, "b", 4_000)));
+        await send("ingest-16", true, "a", 1);
+        await until(async () => expect(await get("a")).toBe(1));
+        // The first shard rejected the call, and the next one took it.
+        expect(await merges(name, "merge", 0, 16)).toBe(1);
+        expect(await merges(name, "merge", 16, 32)).toBe(1);
+        await until(async () => expect(await get("b")).toBe(16 * 4_000));
     });
 
     it("should grow the ingest shards with the traffic, and need no change of the data", async ({ expect }) => {
