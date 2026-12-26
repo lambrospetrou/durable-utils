@@ -46,8 +46,9 @@ const failedFlushes = new Map<string, number>();
 let isolateId: string | undefined;
 const logError = console.error;
 console.error = (...args) => {
-    const { group, target } = (args[0] ?? {}) as { group?: string; target?: string };
-    if (group) add(failedFlushes, `${group}/${target?.includes("-root-") ? "root" : "merge"}`, 1);
+    const { target } = (args[0] ?? {}) as { target?: string };
+    const [, group, kind] = /^(.*)-(root|merge)\b/.exec(target ?? "") ?? [];
+    if (group) add(failedFlushes, `${group}/${kind}`, 1);
     else logError(...args);
 };
 
