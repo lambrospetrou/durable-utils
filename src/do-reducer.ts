@@ -46,6 +46,10 @@ const LOWER_LEVELS = "lower-levels";
  * - `pinned-layer`: the same, but each ingest shard always uses the same merge shard.
  */
 export type ReducerLayout = "levels" | "elastic-layer" | "pinned-layer";
+/** EXPERIMENTAL. The options of the merge group of `elastic-layer`. */
+export type ElasticLayerOptions = Partial<
+    Pick<ElasticShardedDOOptions, "minShards" | "maxAttempts" | "maxUnitsPerSecondPerShard">
+>;
 const MAX_MERGE_SHARDS = 64;
 const SENDERS_PER_MERGE_SHARD = 32;
 
@@ -58,6 +62,7 @@ export interface ReducerRoute {
     /** The target rate of the ingest shards, for the calls between them. */
     maxUnitsPerSecondPerShard: number;
     layout?: ReducerLayout;
+    elasticLayer?: ElasticLayerOptions;
     /** The number of the ingest shard that gets the message. It is 0 for a merge shard, which also sends to the roots. */
     shard: number;
 }
@@ -329,12 +334,17 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 const isLayer = layout === "elastic-layer";
                 const mergers = new ElasticShardedDO(this.#namespace, {
                     ...(isLayer
-                        ? { shardGroupName: `${group}-merge`, maxShards: MAX_MERGE_SHARDS }
+                        ? {
+                              shardGroupName: `${group}-merge`,
+                              maxShards: MAX_MERGE_SHARDS,
+                              minShards: route.elasticLayer?.minShards,
+                          }
                         : // The same group that the callers use, but with a fixed width. So its shards have the same counts of units.
                           { shardGroupName: `${group}-ingest`, minShards: numBelow, maxShards: numBelow }),
-                    maxUnitsPerSecondPerShard,
+                    maxUnitsPerSecondPerShard:
+                        (isLayer && route.elasticLayer?.maxUnitsPerSecondPerShard) || maxUnitsPerSecondPerShard,
                     rateLimit: this.#rateLimit,
-                    maxAttempts: 2,
+                    maxAttempts: (isLayer && route.elasticLayer?.maxAttempts) || 2,
                     idempotent: false,
                     shardGetOptionsFn: () => ({ locationHint }),
                 });
@@ -505,6 +515,8 @@ export interface ShardedReducerDOOptions {
 
     /** EXPERIMENTAL. It is here to compare the layouts. Defaults to `levels`. */
     layout?: ReducerLayout;
+    /** EXPERIMENTAL. */
+    elasticLayer?: ElasticLayerOptions;
 }
 
 type InputOf<T> = T extends { reduceIngest(msg: ReducerIngestMessage<infer I>): any } ? I : never;
@@ -521,7 +533,7 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
     #route: Omit<ReducerRoute, "shard">;
 
     constructor(namespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
-        const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest, layout } = options;
+        const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest, layout, elasticLayer } = options;
         assertPositiveInteger("numRootShards", numRootShards);
         assertPositiveInteger("flushIntervalMs", flushIntervalMs);
         const group = options.shardGroupName.trim();
@@ -536,6 +548,7 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
             locationHint,
             maxUnitsPerSecondPerShard,
             layout,
+            elasticLayer,
         };
         this.ingest = new ElasticShardedDO(namespace, {
             idempotent: false,

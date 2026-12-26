@@ -34,9 +34,17 @@ function percentiles(pairs) {
 
 const sum = (items, name) => items.reduce((total, item) => total + item[name], 0);
 
-async function run(layout) {
+async function run(name) {
+    // For example `elastic-layer:16:100:4`, with `minShards`, `maxUnitsPerSecondPerShard`, and `maxAttempts` of the merge group.
+    const [layout, ...numbers] = name.split(":");
+    const [mergeMin, mergeUnits, mergeAttempts] = numbers.map(Number);
+    const elasticLayer = JSON.stringify({
+        minShards: mergeMin,
+        maxUnitsPerSecondPerShard: mergeUnits,
+        maxAttempts: mergeAttempts,
+    });
     const group = `${layout}-${randomUUID()}`;
-    const params = { group, minShards: MIN_SHARDS, maxShards, layout };
+    const params = { group, minShards: MIN_SHARDS, maxShards, layout, elasticLayer };
     const callers = Math.max(4, Math.ceil(units / batch / SENDS_PER_CALLER));
     const startAt = Date.now() + 3_000;
     const load = { ...params, sends: units / batch / callers, batch, seconds, keys: KEYS, startAt };
@@ -58,7 +66,7 @@ async function run(layout) {
     const all = [...ingest, ...merge];
     const requests = sum(replies, "attempts") + sum(all, "merges") + sum(all, "rejectedMerges") + root.merges;
     return {
-        layout,
+        layout: name,
         units: Number(units),
         batch: Number(batch),
         ingestShards: ingest.length,
@@ -82,6 +90,11 @@ async function run(layout) {
             root: root.peakMergesPerSecond,
             other: Math.max(0, ...all.map((s) => s.peakMergesPerSecond)),
         },
+        // The merge shards from the first: accepted and rejected calls, and the most calls in one second.
+        mergeShardCalls: merge
+            .map((shard) => `${shard.merges}+${shard.rejectedMerges}/${shard.peakMergesPerSecond}`)
+            .join(" "),
+        senderHot: sum(ingest, "hot"),
         requestsPerSend: +(requests / ((units / batch) * seconds)).toFixed(3),
         colos: {
             callers: [...new Set(replies.map((reply) => reply.colo))].join(),

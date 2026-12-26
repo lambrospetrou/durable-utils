@@ -41,7 +41,15 @@ function memoryState(ctx: DurableObjectState): DurableObjectState {
 }
 
 export class BenchReducerDO extends DurableObject<BenchEnv> {
-    #stats = { bornAt: Date.now(), writes: 0, rejectedSends: 0, merges: 0, rejectedMerges: 0, peakMergesPerSecond: 0 };
+    #stats = {
+        bornAt: Date.now(),
+        writes: 0,
+        rejectedSends: 0,
+        merges: 0,
+        rejectedMerges: 0,
+        peakMergesPerSecond: 0,
+        hot: 0,
+    };
     #second = { id: 0, merges: 0 };
     #keys = new Set<string>();
 
@@ -67,7 +75,16 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
             },
         },
         maxUnitsPerSecond: MAX_UNITS_PER_SECOND,
-        rateLimit: { binding: this.env.RATE_LIMITER, limit: RATE_LIMIT },
+        rateLimit: {
+            binding: {
+                limit: async (options) => {
+                    const outcome = await this.env.RATE_LIMITER.limit(options);
+                    if (!outcome.success) this.#stats.hot++;
+                    return outcome;
+                },
+            },
+            limit: RATE_LIMIT,
+        },
         durability: "memory",
     });
 
@@ -198,6 +215,7 @@ export default {
         const group = new ShardedReducerDO<BenchReducerDO>(env.REDUCER, {
             shardGroupName: name,
             layout: params.get("layout") as ReducerLayout,
+            elasticLayer: JSON.parse(params.get("elasticLayer") || "{}"),
             ingest: {
                 maxUnitsPerSecondPerShard: MAX_UNITS_PER_SECOND,
                 minShards: Number(params.get("minShards")) || undefined,
