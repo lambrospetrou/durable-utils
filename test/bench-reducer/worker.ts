@@ -1,0 +1,219 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+    ShardedReducerDO,
+    ShardedReducerDOPeer,
+    type ReducerIngestMessage,
+    type ReducerLayout,
+    type ReducerMergeMessage,
+} from "../../src/do-reducer";
+
+interface BenchEnv {
+    REDUCER: DurableObjectNamespace<BenchReducerDO>;
+    RATE_LIMITER: RateLimit;
+    /** A secret. Without it, the Worker rejects all requests. */
+    BENCH_TOKEN?: string;
+}
+
+/** The time of a write, in ms. */
+type Input = number;
+/** The number of writes for each 10 ms of write time. */
+type Delta = Map<number, number>;
+/** The number of writes for each second of write time, and for each 10 ms of delay from the write to the root. */
+type State = Map<number, Map<number, number>>;
+
+const BUCKET_MS = 10;
+const MAX_UNITS_PER_SECOND = 400;
+const RATE_LIMIT = 50_000;
+
+const add = (map: Map<number, number>, key: number, count: number) => map.set(key, (map.get(key) ?? 0) + count);
+
+/** The storage of the peer, in memory. So also the roots write no rows. */
+function memoryState(ctx: DurableObjectState): DurableObjectState {
+    const values = new Map<string, unknown>();
+    const kv = {
+        get: (key: string) => values.get(key),
+        put: (key: string, value: unknown) => void values.set(key, value),
+        delete: (key: string) => values.delete(key),
+        list: ({ prefix = "" } = {}) => [...values].filter(([key]) => key.startsWith(prefix)),
+    };
+    const storage = { kv, transactionSync: <T>(fn: () => T) => fn() };
+    return { id: ctx.id, storage } as unknown as DurableObjectState;
+}
+
+export class BenchReducerDO extends DurableObject<BenchEnv> {
+    #stats = { bornAt: Date.now(), writes: 0, rejectedSends: 0, merges: 0, rejectedMerges: 0, peakMergesPerSecond: 0 };
+    #second = { id: 0, merges: 0 };
+    #keys = new Set<string>();
+
+    #peer = new ShardedReducerDOPeer<Input, Delta, State>(memoryState(this.ctx), this.env.REDUCER, {
+        reducer: {
+            ingest: (delta, at) => add(new Map(delta), Math.floor(at / BUCKET_MS), 1),
+            combine: (a, b) => {
+                const result = new Map(a);
+                b.forEach((count, bucket) => add(result, bucket, count));
+                return result;
+            },
+            // It changes the state, because the state is only in memory, and only here.
+            apply: (state = new Map(), delta, key) => {
+                this.#keys.add(key);
+                const now = Date.now();
+                delta.forEach((count, bucket) => {
+                    const at = bucket * BUCKET_MS;
+                    const second = Math.floor(at / 1_000);
+                    const delays = state.get(second) ?? new Map<number, number>();
+                    state.set(second, add(delays, Math.max(0, Math.floor((now - at) / BUCKET_MS)), count));
+                });
+                return state;
+            },
+        },
+        maxUnitsPerSecond: MAX_UNITS_PER_SECOND,
+        rateLimit: { binding: this.env.RATE_LIMITER, limit: RATE_LIMIT },
+        durability: "memory",
+    });
+
+    async reduceIngest(msg: ReducerIngestMessage<Input>) {
+        const result = await this.#peer.ingest(msg);
+        if (result.ok) this.#stats.writes += msg.writes.length;
+        else this.#stats.rejectedSends++;
+        return result;
+    }
+
+    async reduceMerge(msg: ReducerMergeMessage<Delta>) {
+        const id = Math.floor(Date.now() / 1_000);
+        if (id !== this.#second.id) this.#second = { id, merges: 0 };
+        this.#stats.peakMergesPerSecond = Math.max(this.#stats.peakMergesPerSecond, ++this.#second.merges);
+        const result = await this.#peer.merge(msg);
+        if (result.ok) this.#stats.merges++;
+        else this.#stats.rejectedMerges++;
+        return result;
+    }
+
+    async reduceGet(key: string) {
+        return this.#peer.get(key);
+    }
+
+    stats() {
+        return this.#stats;
+    }
+
+    /** The delays of all the keys of this root, for each second of write time. */
+    delays(): [second: number, [bucket: number, count: number][]][] {
+        const total: State = new Map();
+        for (const key of this.#keys) {
+            this.#peer.get(key)?.forEach((delays, second) => {
+                const sum = total.get(second) ?? new Map<number, number>();
+                delays.forEach((count, bucket) => add(sum, bucket, count));
+                total.set(second, sum);
+            });
+        }
+        return [...total].map(([second, delays]) => [second, [...delays]]);
+    }
+
+    async colo() {
+        return await fetchColo();
+    }
+}
+
+async function fetchColo() {
+    const trace = await (await fetch("https://www.cloudflare.com/cdn-cgi/trace")).text();
+    return /colo=(\w+)/.exec(trace)?.[1];
+}
+
+/** Sends writes for some seconds at a fixed rate, and does not wait for the slow ones. */
+async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchParams) {
+    const [sendsPerSecond, batch, seconds, keys] = ["sends", "batch", "seconds", "keys"].map((name) =>
+        Number(params.get(name)),
+    ) as [number, number, number, number];
+    const startAt = Number(params.get("startAt"));
+    const shards = new Set<number>();
+    const latencies = new Map<number, number>();
+    /** The number of errors for each second of the run. */
+    const errorSeconds = new Map<number, number>();
+    const result = { accepted: 0, rejected: 0, attempts: 0, errors: 0, error: "", colo: await fetchColo() };
+    const send = async () => {
+        const at = Date.now();
+        try {
+            const writes = Array.from({ length: batch }, () => ({
+                key: `k${Math.floor(Math.random() * keys)}`,
+                value: at,
+            }));
+            const reply = await group.send(writes);
+            result.attempts += reply.attempts;
+            if (reply.ok) {
+                result.accepted += batch;
+                shards.add(reply.shard);
+                add(latencies, Date.now() - at, 1);
+            } else {
+                result.rejected += batch;
+            }
+        } catch (error) {
+            result.errors += batch;
+            add(errorSeconds, Math.floor((at - startAt) / 1_000), 1);
+            result.error = String(error);
+        }
+    };
+    await scheduler.wait(Math.max(0, startAt - Date.now()));
+    const pending: Promise<void>[] = [];
+    // A different phase for each caller, so that the callers do not send at the same time.
+    const phase = Math.random();
+    for (let sent = 0; sent < sendsPerSecond * seconds; sent++) {
+        const wait = startAt + ((sent + phase) * 1_000) / sendsPerSecond - Date.now();
+        if (wait > 0) await scheduler.wait(wait);
+        pending.push(send());
+    }
+    await Promise.all(pending);
+    return { ...result, shards: [...shards], latencies: [...latencies], errorSeconds: [...errorSeconds] };
+}
+
+async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
+    const read = (kind: string, ids: number[]) =>
+        Promise.all(ids.map(async (id) => ({ id, ...(await env.REDUCER.getByName(`${name}-${kind}-${id}`).stats()) })));
+    const ingest = await read("ingest", (params.get("shards") || "0").split(",").map(Number));
+    const merge = [];
+    // All the shards below the width of the group have merges, so 8 empty ones are the end.
+    for (let id = 0; params.get("layout") !== "levels" && id < 64; id += 8) {
+        const next = await read(
+            "merge",
+            Array.from({ length: 8 }, (_, i) => id + i),
+        );
+        merge.push(...next.filter(({ merges, rejectedMerges }) => merges + rejectedMerges > 0));
+        if (next.every(({ merges }) => merges === 0)) break;
+    }
+    const colos = await Promise.all(
+        ["root-0", ...ingest.slice(0, 5).map(({ id }) => `ingest-${id}`)].map((shard) =>
+            env.REDUCER.getByName(`${name}-${shard}`).colo(),
+        ),
+    );
+    return { ingest, merge, colos, root: await env.REDUCER.getByName(`${name}-root-0`).stats() };
+}
+
+export default {
+    async fetch(request, env) {
+        const url = new URL(request.url);
+        if (!env.BENCH_TOKEN || request.headers.get("authorization") !== `Bearer ${env.BENCH_TOKEN}`) {
+            return new Response("Forbidden", { status: 403 });
+        }
+        const params = url.searchParams;
+        const name = params.get("group") ?? "";
+        const group = new ShardedReducerDO<BenchReducerDO>(env.REDUCER, {
+            shardGroupName: name,
+            layout: params.get("layout") as ReducerLayout,
+            ingest: {
+                maxUnitsPerSecondPerShard: MAX_UNITS_PER_SECOND,
+                minShards: Number(params.get("minShards")) || undefined,
+                maxShards: Number(params.get("maxShards")) || undefined,
+                rateLimit: { binding: env.RATE_LIMITER, limit: RATE_LIMIT },
+            },
+        });
+        switch (url.pathname) {
+            case "/load":
+                return Response.json(await load(group, params));
+            case "/delays":
+                return Response.json(await env.REDUCER.getByName(`${name}-root-0`).delays());
+            case "/stats":
+                return Response.json(await stats(env, name, params));
+            default:
+                return new Response("Not found", { status: 404 });
+        }
+    },
+} satisfies ExportedHandler<BenchEnv>;

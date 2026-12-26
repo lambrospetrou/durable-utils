@@ -87,6 +87,28 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         expect(lowest.reduce((sum, { merge }) => sum + merge, 0)).toBeGreaterThan(0);
     });
 
+    it.for(["elastic-layer", "pinned-layer"] as const)(
+        "should merge the deltas of a large group with `%s`",
+        async (layout, { expect }) => {
+            const o = options({ ingest: { minShards: 1_024 }, layout });
+            const group = new ShardedReducerDO(env.CounterReducerDO, o);
+            await Promise.all(
+                Array.from({ length: 50 }, async () => {
+                    expect((await group.send([{ key: "hot", value: 1 }])).ok).toBe(true);
+                }),
+            );
+            await until(async () => expect(await group.get("hot")).toBe(50), 15_000);
+            const merges = async (kind: string, count: number) => {
+                const stubs = Array.from({ length: count }, (_, i) =>
+                    env.CounterReducerDO.getByName(`${o.shardGroupName}-${kind}-${i}`),
+                );
+                return (await Promise.all(stubs.map((stub) => stub.calls()))).reduce((n, { merge }) => n + merge, 0);
+            };
+            expect(await merges("merge", 32)).toBeGreaterThan(0);
+            expect(await merges("ingest", 16)).toBe(0);
+        },
+    );
+
     it("should use the units of the lower shards for the calls between the shards", async ({ expect }) => {
         const callerKeys: string[] = [];
         const limit = (options: RateLimitOptions) => {
