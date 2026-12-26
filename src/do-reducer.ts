@@ -44,14 +44,16 @@ const LOWER_LEVELS = "lower-levels";
  * - `levels`: to the ingest shards of the lower levels.
  * - `elastic-layer`: to a separate elastic group, which sends them to the roots.
  * - `pinned-layer`: the same, but each ingest shard always uses the same merge shard.
+ * - `pinned-retry`: the same, but after a rejection, the ingest shard tries one other merge shard.
  */
-export type ReducerLayout = "levels" | "elastic-layer" | "pinned-layer";
-/** EXPERIMENTAL. The options of the merge group of `elastic-layer`. */
-export type ElasticLayerOptions = Partial<
-    Pick<ElasticShardedDOOptions, "minShards" | "maxAttempts" | "maxUnitsPerSecondPerShard">
->;
+export type ReducerLayout = "levels" | "elastic-layer" | "pinned-layer" | "pinned-retry";
+/** EXPERIMENTAL. The options of the merge group. `sendersPerMergeShard` is for the pinned layouts, and the others are for `elastic-layer`. */
+export type MergeGroupOptions = Partial<
+    Pick<ElasticShardedDOOptions, "minShards" | "maxShards" | "maxAttempts" | "maxUnitsPerSecondPerShard">
+> & { sendersPerMergeShard?: number };
 const MAX_MERGE_SHARDS = 64;
 const SENDERS_PER_MERGE_SHARD = 32;
+const MIN_OTHER_MERGE_SHARDS = 3;
 
 /** Where the deltas go. It travels with each message, because a Durable Object cannot get options when it starts. */
 export interface ReducerRoute {
@@ -62,7 +64,7 @@ export interface ReducerRoute {
     /** The target rate of the ingest shards, for the calls between them. */
     maxUnitsPerSecondPerShard: number;
     layout?: ReducerLayout;
-    elasticLayer?: ElasticLayerOptions;
+    mergeGroup?: MergeGroupOptions;
     /** The number of the ingest shard that gets the message. It is 0 for a merge shard, which also sends to the roots. */
     shard: number;
 }
@@ -115,6 +117,12 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
      */
     maxUnitsPerSecond: number;
 
+    /**
+     * EXPERIMENTAL. The units of one call from another ingest shard. Defaults to 1. Use more when a merge needs much CPU
+     * time: with 400 units per second and merges of 30 ms, 16 units give at most 25 merges per second.
+     */
+    unitsPerMerge?: number;
+
     /** The same binding that the callers use in `ingest.rateLimit`, for the calls between the ingest shards. */
     rateLimit: ElasticShardedDOOptions["rateLimit"];
 
@@ -162,6 +170,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #namespace: DurableObjectNamespace<undefined>;
     #operators: ReducerOperators<Input, Delta, State>;
     #budget: WorkBudget;
+    #unitsPerMerge: number;
     #rateLimit: ElasticShardedDOOptions["rateLimit"];
     #durable: boolean;
     #maxPendingKeys: number;
@@ -198,6 +207,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             jurisdiction ? namespace.jurisdiction(jurisdiction) : namespace
         ) as DurableObjectNamespace<undefined>;
         this.#budget = new WorkBudget({ maxUnitsPerSecond: options.maxUnitsPerSecond });
+        this.#unitsPerMerge = options.unitsPerMerge ?? 1;
         this.#rateLimit = options.rateLimit;
         this.#durable = options.durability !== "memory";
         this.#maxPendingKeys = maxPendingKeys;
@@ -232,6 +242,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 if (this.#pending.size >= this.#maxPendingKeys) {
                     work.reject("Too many keys wait for their root");
                 }
+                work.charge(this.#unitsPerMerge);
                 const entries = deltas.map(([key, delta]) => ({ key, delta }));
                 await this.#buffer(route, entries, (pending, { key, delta }) => this.#combine(key, pending, delta));
             });
@@ -318,33 +329,44 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     async #send(route: ReducerRoute, numBelow: number, target: string, batch: Map<string, Delta>): Promise<void> {
         let isDelivered = false;
         try {
-            const { group, locationHint, maxUnitsPerSecondPerShard, layout } = route;
+            const { group, locationHint, maxUnitsPerSecondPerShard, layout, mergeGroup } = route;
             const merge = (stub: unknown, message: ReducerMergeMessage<Delta>) =>
                 (stub as ShardedReducerDOTarget<Input, Delta, State>).reduceMerge(message);
             const deltas = [...batch];
             let result: WorkResult<void>;
             if (numBelow === 0) {
                 result = await merge(stubByName(this.#namespace, target, { locationHint }), { deltas });
-            } else if (layout === "pinned-layer") {
-                // The number of merge shards follows the number of ingest shards, and each one has at most 32 senders.
-                const name = `${group}-merge-${Math.floor((route.shard - 16) / SENDERS_PER_MERGE_SHARD)}`;
-                const stub = stubByName(this.#namespace, name, { locationHint });
-                result = await merge(stub, { route: { ...route, shard: 0 }, deltas });
+            } else if (layout === "pinned-layer" || layout === "pinned-retry") {
+                // The number of merge shards follows the number of ingest shards, and each one has a fixed number of senders.
+                const pinned = Math.floor(
+                    (route.shard - 16) / (mergeGroup?.sendersPerMergeShard ?? SENDERS_PER_MERGE_SHARD),
+                );
+                const mergeOn = (shard: number) =>
+                    merge(stubByName(this.#namespace, `${group}-merge-${shard}`, { locationHint }), {
+                        route: { ...route, shard: 0 },
+                        deltas,
+                    });
+                result = await mergeOn(pinned);
+                if (!result.ok && layout === "pinned-retry") {
+                    // The merge shards below this one have senders too, because the ingest group grows from its first shard.
+                    const others = Math.max(pinned, MIN_OTHER_MERGE_SHARDS);
+                    result = await mergeOn((pinned + 1 + Math.floor(Math.random() * others)) % (others + 1));
+                }
             } else {
                 const isLayer = layout === "elastic-layer";
                 const mergers = new ElasticShardedDO(this.#namespace, {
                     ...(isLayer
                         ? {
                               shardGroupName: `${group}-merge`,
-                              maxShards: MAX_MERGE_SHARDS,
-                              minShards: route.elasticLayer?.minShards,
+                              maxShards: mergeGroup?.maxShards ?? MAX_MERGE_SHARDS,
+                              minShards: mergeGroup?.minShards,
                           }
                         : // The same group that the callers use, but with a fixed width. So its shards have the same counts of units.
                           { shardGroupName: `${group}-ingest`, minShards: numBelow, maxShards: numBelow }),
                     maxUnitsPerSecondPerShard:
-                        (isLayer && route.elasticLayer?.maxUnitsPerSecondPerShard) || maxUnitsPerSecondPerShard,
+                        (isLayer && mergeGroup?.maxUnitsPerSecondPerShard) || maxUnitsPerSecondPerShard,
                     rateLimit: this.#rateLimit,
-                    maxAttempts: (isLayer && route.elasticLayer?.maxAttempts) || 2,
+                    maxAttempts: (isLayer && mergeGroup?.maxAttempts) || 2,
                     idempotent: false,
                     shardGetOptionsFn: () => ({ locationHint }),
                 });
@@ -362,7 +384,13 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             const failures = (this.#failing.get(target)?.failures ?? 0) + 1;
             const backoffMs = Math.min(route.flushIntervalMs * 2 ** failures, MAX_BACKOFF_MS);
             this.#failing.set(target, { failures, retryAt: Date.now() + backoffMs * (0.5 + Math.random() / 2) });
-            console.error({ message: "ShardedReducerDO: a flush failed", target, failures, error: String(error) });
+            console.error({
+                message: "ShardedReducerDO: a flush failed",
+                group: route.group,
+                target,
+                failures,
+                error: String(error),
+            });
         }
         for (const [key, delta] of batch) {
             this.#inflight.delete(key);
@@ -516,7 +544,7 @@ export interface ShardedReducerDOOptions {
     /** EXPERIMENTAL. It is here to compare the layouts. Defaults to `levels`. */
     layout?: ReducerLayout;
     /** EXPERIMENTAL. */
-    elasticLayer?: ElasticLayerOptions;
+    mergeGroup?: MergeGroupOptions;
 }
 
 type InputOf<T> = T extends { reduceIngest(msg: ReducerIngestMessage<infer I>): any } ? I : never;
@@ -533,7 +561,7 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
     #route: Omit<ReducerRoute, "shard">;
 
     constructor(namespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
-        const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest, layout, elasticLayer } = options;
+        const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest, layout, mergeGroup } = options;
         assertPositiveInteger("numRootShards", numRootShards);
         assertPositiveInteger("flushIntervalMs", flushIntervalMs);
         const group = options.shardGroupName.trim();
@@ -548,7 +576,7 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
             locationHint,
             maxUnitsPerSecondPerShard,
             layout,
-            elasticLayer,
+            mergeGroup,
         };
         this.ingest = new ElasticShardedDO(namespace, {
             idempotent: false,

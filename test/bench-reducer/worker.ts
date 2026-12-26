@@ -1,3 +1,5 @@
+// @ts-expect-error The project has no Node.js types.
+import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import {
     ShardedReducerDO,
@@ -25,7 +27,7 @@ const BUCKET_MS = 10;
 const MAX_UNITS_PER_SECOND = 400;
 const RATE_LIMIT = 50_000;
 
-const add = (map: Map<number, number>, key: number, count: number) => map.set(key, (map.get(key) ?? 0) + count);
+const add = <K>(map: Map<K, number>, key: K, count: number) => map.set(key, (map.get(key) ?? 0) + count);
 
 /** The storage of the peer, in memory. So also the roots write no rows. */
 function memoryState(ctx: DurableObjectState): DurableObjectState {
@@ -40,6 +42,25 @@ function memoryState(ctx: DurableObjectState): DurableObjectState {
     return { id: ctx.id, storage } as unknown as DurableObjectState;
 }
 
+/** The failed flushes of this isolate, for each group. The Durable Objects of an isolate share it. */
+const failedFlushes = new Map<string, number>();
+let isolateId: string | undefined;
+const logError = console.error;
+console.error = (...args) => {
+    const { group, target } = (args[0] ?? {}) as { group?: string; target?: string };
+    if (group) add(failedFlushes, `${group}/${target?.includes("-root-") ? "root" : "merge"}`, 1);
+    else logError(...args);
+};
+
+const block = new Uint8Array(1_000_000);
+
+/** Uses the CPU. It is a native function, because the speed of a loop in JavaScript depends on its optimization. */
+function burn(blocks: number) {
+    const hash = createHash("sha512");
+    for (let i = 0; i < blocks; i++) hash.update(block);
+    return hash.digest("hex");
+}
+
 export class BenchReducerDO extends DurableObject<BenchEnv> {
     #stats = {
         bornAt: Date.now(),
@@ -51,6 +72,12 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         hot: 0,
     };
     #second = { id: 0, merges: 0 };
+    /** From the name of the group: `B<blocks for each merge>-R<merges per second, or 0>-T<blocks for each merge in a root>-`. */
+    #cost = /B(\d+)-R(\d+)-T(\d+)-/
+        .exec(this.ctx.id.name ?? "")
+        ?.slice(1)
+        .map(Number) ?? [0, 0, 0];
+    #keepAlive?: ReturnType<typeof setTimeout>;
     #keys = new Set<string>();
 
     #peer = new ShardedReducerDOPeer<Input, Delta, State>(memoryState(this.ctx), this.env.REDUCER, {
@@ -75,6 +102,8 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
             },
         },
         maxUnitsPerSecond: MAX_UNITS_PER_SECOND,
+        // `R` merges per second use all the units.
+        unitsPerMerge: MAX_UNITS_PER_SECOND / (this.#cost[1] || MAX_UNITS_PER_SECOND),
         rateLimit: {
             binding: {
                 limit: async (options) => {
@@ -88,7 +117,13 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         durability: "memory",
     });
 
+    /** Without a timer, an idle Durable Object loses the counters. */
+    #stayInMemory() {
+        this.#keepAlive ??= setTimeout(() => (this.#keepAlive = undefined), 45_000);
+    }
+
     async reduceIngest(msg: ReducerIngestMessage<Input>) {
+        this.#stayInMemory();
         const result = await this.#peer.ingest(msg);
         if (result.ok) this.#stats.writes += msg.writes.length;
         else this.#stats.rejectedSends++;
@@ -96,10 +131,12 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
     }
 
     async reduceMerge(msg: ReducerMergeMessage<Delta>) {
+        this.#stayInMemory();
         const id = Math.floor(Date.now() / 1_000);
         if (id !== this.#second.id) this.#second = { id, merges: 0 };
         this.#stats.peakMergesPerSecond = Math.max(this.#stats.peakMergesPerSecond, ++this.#second.merges);
         const result = await this.#peer.merge(msg);
+        if (result.ok) burn(this.#cost[msg.route ? 0 : 2]!);
         if (result.ok) this.#stats.merges++;
         else this.#stats.rejectedMerges++;
         return result;
@@ -110,7 +147,17 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
     }
 
     stats() {
-        return this.#stats;
+        isolateId ??= crypto.randomUUID();
+        const group = this.ctx.id.name!.replace(/-(root|ingest|merge)-\d+$/, "");
+        const failed = {
+            merge: failedFlushes.get(`${group}/merge`) ?? 0,
+            root: failedFlushes.get(`${group}/root`) ?? 0,
+        };
+        return { ...this.#stats, isolateId, failed };
+    }
+
+    burn(blocks: number) {
+        return burn(blocks);
     }
 
     /** The delays of all the keys of this root, for each second of write time. */
@@ -146,6 +193,7 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
     const latencies = new Map<number, number>();
     /** The number of errors for each second of the run. */
     const errorSeconds = new Map<number, number>();
+    const failedShards = new Map<number, number>();
     const result = { accepted: 0, rejected: 0, attempts: 0, errors: 0, error: "", colo: await fetchColo() };
     const send = async () => {
         const at = Date.now();
@@ -154,7 +202,12 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
                 key: `k${Math.floor(Math.random() * keys)}`,
                 value: at,
             }));
-            const reply = await group.send(writes);
+            const reply = await group.send(writes, {
+                shouldRetry: (_error, _attempt, shard) => {
+                    add(failedShards, shard, 1);
+                    return false;
+                },
+            });
             result.attempts += reply.attempts;
             if (reply.ok) {
                 result.accepted += batch;
@@ -179,7 +232,13 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
         pending.push(send());
     }
     await Promise.all(pending);
-    return { ...result, shards: [...shards], latencies: [...latencies], errorSeconds: [...errorSeconds] };
+    return {
+        ...result,
+        shards: [...shards],
+        latencies: [...latencies],
+        errorSeconds: [...errorSeconds],
+        failedShards: [...failedShards],
+    };
 }
 
 async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
@@ -188,7 +247,7 @@ async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
     const ingest = await read("ingest", (params.get("shards") || "0").split(",").map(Number));
     const merge = [];
     // All the shards below the width of the group have merges, so 8 empty ones are the end.
-    for (let id = 0; params.get("layout") !== "levels" && id < 64; id += 8) {
+    for (let id = 0; params.get("layout") !== "levels" && id < 256; id += 8) {
         const next = await read(
             "merge",
             Array.from({ length: 8 }, (_, i) => id + i),
@@ -215,7 +274,7 @@ export default {
         const group = new ShardedReducerDO<BenchReducerDO>(env.REDUCER, {
             shardGroupName: name,
             layout: params.get("layout") as ReducerLayout,
-            elasticLayer: JSON.parse(params.get("elasticLayer") || "{}"),
+            mergeGroup: JSON.parse(params.get("mergeGroup") || "{}"),
             ingest: {
                 maxUnitsPerSecondPerShard: MAX_UNITS_PER_SECOND,
                 minShards: Number(params.get("minShards")) || undefined,
@@ -226,6 +285,17 @@ export default {
         switch (url.pathname) {
             case "/load":
                 return Response.json(await load(group, params));
+            case "/burn": {
+                const ms = [];
+                for (let i = 0; i < 8; i++) {
+                    const stub = env.REDUCER.getByName(`burn-${i}`);
+                    await stub.burn(1);
+                    const startAt = Date.now();
+                    await stub.burn(Number(params.get("blocks")));
+                    ms.push(Date.now() - startAt);
+                }
+                return Response.json(ms);
+            }
             case "/delays":
                 return Response.json(await env.REDUCER.getByName(`${name}-root-0`).delays());
             case "/stats":

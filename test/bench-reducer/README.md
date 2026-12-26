@@ -15,4 +15,13 @@ The arguments are the writes per second, the writes in one `send()`, the seconds
 the layouts with a comma between them. `MIN_SHARDS` sets `minShards` of the ingest group. Use `MIN_SHARDS=16` to compare the
 layouts, because a new group that gets thousands of requests in its first second returns overload errors with all of them.
 
+`BURN` and `ROOT_BURN` add CPU time to each merge in a merge shard and in the root: 14 is about 30 ms. `MERGES` is the number of
+merges per second that one merge shard takes, with the units of `work.charge()`. With them, run one layout at a time, because
+the Durable Objects of different runs can share an isolate:
+
+```bash
+MIN_SHARDS=16 BURN=14 MERGES=25 node run.mjs 200000 100 12 0 elastic-layer:16:400:2:128
+MIN_SHARDS=16 BURN=14 MERGES=25 node run.mjs 200000 100 12 0 pinned-retry:8
+```
+
 `npx wrangler delete` removes the Worker and its Durable Objects.

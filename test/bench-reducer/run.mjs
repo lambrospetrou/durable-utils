@@ -2,7 +2,7 @@
 //   BENCH_URL=... BENCH_TOKEN=... node run.mjs <units per second> <writes per send> [seconds] [maxShards] [layouts]
 import { randomUUID } from "node:crypto";
 
-const { BENCH_URL, BENCH_TOKEN, MIN_SHARDS = "0" } = process.env;
+const { BENCH_URL, BENCH_TOKEN, MIN_SHARDS = "0", BURN = "0", MERGES = "0", ROOT_BURN = "0" } = process.env;
 const [units, batch, seconds = "20", maxShards = "0", layouts = "levels,elastic-layer,pinned-layer"] =
     process.argv.slice(2);
 const KEYS = 20;
@@ -35,16 +35,19 @@ function percentiles(pairs) {
 const sum = (items, name) => items.reduce((total, item) => total + item[name], 0);
 
 async function run(name) {
-    // For example `elastic-layer:16:100:4`, with `minShards`, `maxUnitsPerSecondPerShard`, and `maxAttempts` of the merge group.
+    // For example `elastic-layer:16:100:4:128`: `minShards`, `maxUnitsPerSecondPerShard`, `maxAttempts`, and `maxShards` of the merge group.
+    // `pinned-retry:8` has 8 senders for each merge shard.
     const [layout, ...numbers] = name.split(":");
-    const [mergeMin, mergeUnits, mergeAttempts] = numbers.map(Number);
-    const elasticLayer = JSON.stringify({
+    const [mergeMin, mergeUnits, mergeAttempts, mergeMax] = numbers.map(Number);
+    const mergeGroup = JSON.stringify({
         minShards: mergeMin,
         maxUnitsPerSecondPerShard: mergeUnits,
         maxAttempts: mergeAttempts,
+        maxShards: mergeMax,
+        sendersPerMergeShard: layout.startsWith("pinned") ? mergeMin : undefined,
     });
-    const group = `${layout}-${randomUUID()}`;
-    const params = { group, minShards: MIN_SHARDS, maxShards, layout, elasticLayer };
+    const group = `${layout}-B${BURN}-R${MERGES}-T${ROOT_BURN}-${randomUUID()}`;
+    const params = { group, minShards: MIN_SHARDS, maxShards, layout, mergeGroup };
     const callers = Math.max(4, Math.ceil(units / batch / SENDS_PER_CALLER));
     const startAt = Date.now() + 3_000;
     const load = { ...params, sends: units / batch / callers, batch, seconds, keys: KEYS, startAt };
@@ -61,6 +64,10 @@ async function run(name) {
 
     const shards = [...new Set(replies.flatMap((reply) => reply.shards))].sort((a, b) => a - b);
     const { ingest, merge, root, colos } = await call("/stats", { ...params, shards: shards.join() });
+    const failedShards = replies.flatMap((reply) => reply.failedShards);
+    const isolateOf = new Map(ingest.map((shard) => [shard.id, shard.isolateId]));
+    const mergeIsolates = new Set(merge.map((shard) => shard.isolateId));
+    const isNextToMerge = (id) => mergeIsolates.has(isolateOf.get(id));
     const inMs = ({ p50, p90, p99, max }) => ({ p50: p50 * 10, p90: p90 * 10, p99: p99 * 10, max: max * 10 });
     const isWarm = ([second]) => second >= Math.floor(startAt / 1_000) + WARM_UP_SECONDS;
     const all = [...ingest, ...merge];
@@ -94,6 +101,20 @@ async function run(name) {
         mergeShardCalls: merge
             .map((shard) => `${shard.merges}+${shard.rejectedMerges}/${shard.peakMergesPerSecond}`)
             .join(" "),
+        // The failed calls of the ingest shards to the merge shards, and of all shards to the root.
+        failedFlushes: [...new Map([...all, root].map((shard) => [shard.isolateId, shard.failed])).values()].reduce(
+            (total, failed) => ({ merge: total.merge + failed.merge, root: total.root + failed.root }),
+            { merge: 0, root: 0 },
+        ),
+        // How many of the failed sends went to an ingest shard that shares its isolate with a merge shard.
+        failedSends: {
+            all: failedShards.reduce((total, [, count]) => total + count, 0),
+            nextToMerge: failedShards.reduce((total, [id, count]) => total + (isNextToMerge(id) ? count : 0), 0),
+            shardsNextToMerge: +(ingest.filter(({ id }) => isNextToMerge(id)).length / ingest.length).toFixed(2),
+        },
+        objectsPerIsolate: +((all.length + 1) / new Set([...all, root].map((shard) => shard.isolateId)).size).toFixed(
+            1,
+        ),
         senderHot: sum(ingest, "hot"),
         requestsPerSend: +(requests / ((units / batch) * seconds)).toFixed(3),
         colos: {
