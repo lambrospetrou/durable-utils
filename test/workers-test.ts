@@ -9,6 +9,13 @@ import {
     BallotNumber,
 } from "../src/experimental/consensus/caspaxos";
 import { WorkBudget, type WorkResult } from "../src/work-budget";
+import {
+    type ReducerIngestMessage,
+    type ReducerMergeMessage,
+    ShardedReducerDOPeer,
+    type ShardedReducerDOTarget,
+} from "../src/do-reducer";
+import { apiUsageOperators, type RequestLog, type UsageDelta, type UsageSummary } from "./reducer-api-usage";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
 export class SQLiteDO extends DurableObject {
@@ -52,6 +59,95 @@ export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode
         extra?: any,
     ): Promise<AcceptResult> {
         return await this.acceptorClient.accept(key, ballot, value, promise, extra);
+    }
+}
+
+/** The fields that let a test make the reducer fail, and count its calls. */
+abstract class ReducerDO<Input, Delta, State>
+    extends DurableObject<Env>
+    implements ShardedReducerDOTarget<Input, Delta, State>
+{
+    protected abstract peer: ShardedReducerDOPeer<Input, Delta, State>;
+    protected abstract makePeer(): ShardedReducerDOPeer<Input, Delta, State>;
+    #failMerges = false;
+    #mergeDelayMs = 0;
+    #calls = { ingest: 0, merge: 0, alarm: 0 };
+
+    configure(options: { failMerges?: boolean; mergeDelayMs?: number }) {
+        this.#failMerges = options.failMerges ?? false;
+        this.#mergeDelayMs = options.mergeDelayMs ?? 0;
+    }
+
+    calls() {
+        return this.#calls;
+    }
+
+    /** The deltas in storage. */
+    storedDeltas(): [key: string, delta: unknown][] {
+        const prefix = "__du_reducer:p:";
+        return [...this.ctx.storage.kv.list<{ v: unknown }>({ prefix })].map(([key, { v }]) => [
+            key.slice(prefix.length),
+            v,
+        ]);
+    }
+
+    /** A new peer has the state that a new instance of the Durable Object has. */
+    restart() {
+        this.peer = this.makePeer();
+    }
+
+    async reduceIngest(msg: ReducerIngestMessage<Input>) {
+        this.#calls.ingest++;
+        return this.peer.ingest(msg);
+    }
+
+    async reduceMerge(msg: ReducerMergeMessage<Delta>) {
+        this.#calls.merge++;
+        await scheduler.wait(this.#mergeDelayMs);
+        if (this.#failMerges) throw new Error("simulated merge error");
+        return this.peer.merge(msg);
+    }
+
+    async reduceGet(key: string) {
+        return this.peer.get(key);
+    }
+
+    async alarm() {
+        this.#calls.alarm++;
+        await this.peer.alarm();
+    }
+}
+
+export class CounterReducerDO extends ReducerDO<number, number, number> {
+    protected peer = this.makePeer();
+    protected makePeer() {
+        return new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
+            reducer: (a, b) => a + b,
+            maxUnitsPerSecond: 1_000,
+            maxPendingKeys: 100,
+            maxKeysPerBatch: 10,
+        });
+    }
+}
+
+export class MemoryCounterReducerDO extends ReducerDO<number, number, number> {
+    protected peer = this.makePeer();
+    protected makePeer() {
+        return new ShardedReducerDOPeer<number>(this.ctx, this.env.MemoryCounterReducerDO, {
+            reducer: (a, b) => a + b,
+            maxUnitsPerSecond: 1_000,
+            durability: "memory",
+        });
+    }
+}
+
+export class ApiUsageReducerDO extends ReducerDO<RequestLog, UsageDelta, UsageSummary> {
+    protected peer = this.makePeer();
+    protected makePeer() {
+        return new ShardedReducerDOPeer<RequestLog, UsageDelta, UsageSummary>(this.ctx, this.env.ApiUsageReducerDO, {
+            reducer: apiUsageOperators,
+            maxUnitsPerSecond: 1_000,
+        });
     }
 }
 

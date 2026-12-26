@@ -7,13 +7,16 @@ interface __BaseEnv_Env {
 	RegionPlacerDO: DurableObjectNamespace<import("./workers-test").RegionPlacerDO>;
 	CASPaxosDO: DurableObjectNamespace<import("./workers-test").CASPaxosDO>;
 	ElasticDO: DurableObjectNamespace<import("./workers-test").ElasticDO>;
+	CounterReducerDO: DurableObjectNamespace<import("./workers-test").CounterReducerDO>;
+	MemoryCounterReducerDO: DurableObjectNamespace<import("./workers-test").MemoryCounterReducerDO>;
+	ApiUsageReducerDO: DurableObjectNamespace<import("./workers-test").ApiUsageReducerDO>;
 	RegionPlacer: Service<typeof import("./workers-test").RegionPlacer>;
 	TargetWorker: Service<typeof import("./workers-test").TargetWorker>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./workers-test");
-		durableNamespaces: "SQLiteDO" | "RegionPlacerDO" | "CASPaxosDO" | "ElasticDO";
+		durableNamespaces: "SQLiteDO" | "RegionPlacerDO" | "CASPaxosDO" | "ElasticDO" | "CounterReducerDO" | "MemoryCounterReducerDO" | "ApiUsageReducerDO";
 	}
 	interface Env extends __BaseEnv_Env {}
 }

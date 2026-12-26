@@ -21,6 +21,10 @@ bindings = [
 	{ name = "CASPaxosDO", class_name = "CASPaxosDO" },
 
 	{ name = "ElasticDO", class_name = "ElasticDO" },
+
+	{ name = "CounterReducerDO", class_name = "CounterReducerDO" },
+	{ name = "MemoryCounterReducerDO", class_name = "MemoryCounterReducerDO" },
+	{ name = "ApiUsageReducerDO", class_name = "ApiUsageReducerDO" },
 ]
 
 [[ratelimits]]
@@ -35,3 +39,7 @@ new_sqlite_classes = ["SQLiteDO", "RegionPlacerDO", "CASPaxosDO"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["ElasticDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["CounterReducerDO", "MemoryCounterReducerDO", "ApiUsageReducerDO"]
