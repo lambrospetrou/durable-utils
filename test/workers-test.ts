@@ -78,9 +78,21 @@ abstract class ReducerDO<Input, Delta, State>
     /** The merges wait for it. */
     #hold = Promise.withResolvers<void>();
     #calls = { ingest: 0, merge: 0, alarm: 0 };
+    #isLimiterFull = false;
+    #limiterKeys: string[] = [];
+    protected rateLimit = {
+        binding: {
+            limit: async (options: RateLimitOptions) => {
+                this.#limiterKeys.push(options.key);
+                return this.#isLimiterFull ? { success: false } : this.env.ELASTIC_RATE_LIMITER.limit(options);
+            },
+        },
+        limit: 50_000,
+    };
 
-    configure(options: { failMerges?: boolean; holdMerges?: boolean }) {
+    configure(options: { failMerges?: boolean; holdMerges?: boolean; isLimiterFull?: boolean }) {
         this.#failMerges = options.failMerges ?? false;
+        this.#isLimiterFull = options.isLimiterFull ?? false;
         this.#hold.resolve();
         this.#hold = Promise.withResolvers<void>();
         if (!options.holdMerges) this.#hold.resolve();
@@ -88,6 +100,11 @@ abstract class ReducerDO<Input, Delta, State>
 
     calls() {
         return this.#calls;
+    }
+
+    /** The keys of the rate limiting binding that this Durable Object used. */
+    limiterKeys() {
+        return this.#limiterKeys;
     }
 
     /** The deltas in storage. */
@@ -139,6 +156,7 @@ export class CounterReducerDO extends ReducerDO<number, number, number> {
     protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
         reducer: (a, b) => a + b,
         maxUnitsPerSecond: 1_000,
+        rateLimit: this.rateLimit,
         maxPendingKeys: 100,
         maxKeysPerBatch: 10,
     });
@@ -148,6 +166,7 @@ export class MemoryCounterReducerDO extends ReducerDO<number, number, number> {
     protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.MemoryCounterReducerDO, {
         reducer: (a, b) => a + b,
         maxUnitsPerSecond: 1_000,
+        rateLimit: this.rateLimit,
         durability: "memory",
     });
 }
@@ -159,6 +178,7 @@ export class ApiUsageReducerDO extends ReducerDO<RequestLog, UsageDelta, UsageSu
         {
             reducer: apiUsageOperators,
             maxUnitsPerSecond: 1_000,
+            rateLimit: this.rateLimit,
         },
     );
 }

@@ -15,27 +15,20 @@ export function shardForKey(key: string, numShards: number): number {
     return xxHash32(key, GOLDEN_RATIO) % numShards;
 }
 
-const FAN_IN = 16;
+/** The levels of the ingest shards: 0 to 15, 16 to 255, 256 to 4,095, and so on. */
+const LEVEL_FACTOR = 16;
 
 /**
- * Returns the ingest shard that merges the deltas of this one, or `undefined` when the shard sends to the roots.
+ * Returns the number of ingest shards in the levels below the level of this one. The shard sends its deltas to one of them.
+ * It is 0 for the lowest level, which sends to the roots.
  *
- * It removes the first digit of the shard number in base 16: 0x2a5 -> 0xa5 -> 0x5 -> root. So the parent is always a
- * smaller number, and it depends on nothing else. A group of any size has a tree, and a change of the size moves nothing.
- *
- * | Shards | Hops to a root | Senders to a root | Senders to one shard |
- * | ------ | -------------- | ----------------- | -------------------- |
- * | 16     | 1              | 16                | 0                    |
- * | 256    | 2              | 16                | 15                   |
- * | 1,024  | 3              | 16                | 18                   |
+ * It depends only on the shard number. So a group of any size has the levels that it needs, and a change of the size moves
+ * nothing. The deltas always go to a lower level, so they need at most 3 hops to a root with up to 4,096 shards.
  */
-export function parentShard(shard: number): number | undefined {
-    if (shard < FAN_IN) {
-        return undefined;
+export function numShardsBelow(shard: number): number {
+    let start = 0;
+    for (let end = LEVEL_FACTOR; shard >= end; end *= LEVEL_FACTOR) {
+        start = end;
     }
-    let size = FAN_IN;
-    while (size * FAN_IN <= shard) {
-        size *= FAN_IN;
-    }
-    return shard % size;
+    return start;
 }

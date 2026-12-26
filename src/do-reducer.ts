@@ -1,7 +1,7 @@
 import { ElasticShardedDO, type ElasticResult, type ElasticShardedDOOptions } from "./elastic-sharded-do.js";
 import { StaticShardedDO, type TryOneOptions } from "./do-sharding.js";
 import { stubByName } from "./do-utils";
-import { parentShard, shardForKey } from "./shard-routing.js";
+import { numShardsBelow, shardForKey } from "./shard-routing.js";
 import { assertPositiveInteger } from "./unit-counter.js";
 import { WorkBudget, type WorkResult } from "./work-budget.js";
 
@@ -13,7 +13,7 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  * ```text
  * send() ──> ingest-0..W   ElasticShardedDO: any shard takes any write, and W follows the traffic
  *             │  ↑ │ timer   one delta for each key
- *             │  └─┘         the shards from 16 send to a shard with a smaller number, which merges the deltas
+ *             │  └─┘         the shards from 16 send to a shard of a lower level, which merges the deltas
  *             └──────────> root-0..R-1   StaticShardedDO: hash(key) % R, has the value <── get()
  * ```
  *
@@ -28,15 +28,16 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  *   max or set union, when this is not acceptable.
  * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop up to 16 ingest shards, 2 up to 256, and
  *   3 up to 4,096.
- * - With up to 1,024 ingest shards, at most 18 of them send to the same ingest shard, and 16 to the same root. Each one sends
- *   one call in each flush interval, or more when more than `maxKeysPerBatch` keys wait. These calls do not count as units
- *   of `maxUnitsPerSecond`.
+ * - A call from one ingest shard to another is a normal request of the elastic group, and costs 1 unit. When the shards of
+ *   the lower levels have no units left, the deltas wait. In most cases, this is until the next second.
  */
 
 /** The longest wait before the next send to a Durable Object that fails. */
 const MAX_BACKOFF_MS = 10_000;
 /** The alarm is this much later than the flush. While there is traffic, the Durable Object runs one alarm in this time. */
 const FALLBACK_ALARM_MS = 5_000;
+/** The target of the deltas that any shard of the lower levels can take. */
+const LOWER_LEVELS = "lower-levels";
 
 /** Where the deltas go. It travels with each message, because a Durable Object cannot get options when it starts. */
 export interface ReducerRoute {
@@ -44,6 +45,8 @@ export interface ReducerRoute {
     numRootShards: number;
     flushIntervalMs: number;
     locationHint?: DurableObjectLocationHint;
+    /** The target rate of the ingest shards, for the calls between them. */
+    maxUnitsPerSecondPerShard: number;
     /** The number of the ingest shard that gets the message. */
     shard: number;
 }
@@ -69,7 +72,7 @@ export interface ReducerMergeMessage<Delta> {
  */
 export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> extends Rpc.DurableObjectBranded {
     reduceIngest(msg: ReducerIngestMessage<Input>): Promise<WorkResult<void>>;
-    reduceMerge(msg: ReducerMergeMessage<Delta>): Promise<void>;
+    reduceMerge(msg: ReducerMergeMessage<Delta>): Promise<WorkResult<void>>;
     reduceGet(key: string): Promise<State | undefined>;
 }
 
@@ -92,9 +95,12 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
 
     /**
      * The writes per second that one ingest shard takes, before it rejects them. See `maxUnitsPerSecond` of `WorkBudget`.
-     * One write costs 1 unit.
+     * One write costs 1 unit, and so does one call from another ingest shard.
      */
     maxUnitsPerSecond: number;
+
+    /** The same binding that the callers use in `ingest.rateLimit`, for the calls between the ingest shards. */
+    rateLimit: ElasticShardedDOOptions["rateLimit"];
 
     /**
      * - `storage`: a write is in storage before `send()` returns, until the next Durable Object has it.
@@ -140,6 +146,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #namespace: DurableObjectNamespace<undefined>;
     #operators: ReducerOperators<Input, Delta, State>;
     #budget: WorkBudget;
+    #rateLimit: ElasticShardedDOOptions["rateLimit"];
     #durable: boolean;
     #maxPendingKeys: number;
     #maxKeysPerBatch: number;
@@ -157,7 +164,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #pending = new Map<string, Delta>();
     /** The deltas of the flush that runs now. Storage has `combine(inflight, pending)` for each key. */
     #inflight = new Map<string, Delta>();
-    /** The Durable Objects that failed the last call. */
+    /** The targets that failed or rejected the last call. */
     #failing = new Map<string, { failures: number; retryAt: number }>();
 
     constructor(
@@ -175,6 +182,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             jurisdiction ? namespace.jurisdiction(jurisdiction) : namespace
         ) as DurableObjectNamespace<undefined>;
         this.#budget = new WorkBudget({ maxUnitsPerSecond: options.maxUnitsPerSecond });
+        this.#rateLimit = options.rateLimit;
         this.#durable = options.durability !== "memory";
         this.#maxPendingKeys = maxPendingKeys;
         this.#maxKeysPerBatch = maxKeysPerBatch;
@@ -201,15 +209,16 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     }
 
     /** Takes the deltas of another Durable Object of the group. Call it from `reduceMerge()`. */
-    async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<void> {
+    async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<WorkResult<void>> {
         if (route) {
-            this.#load();
-            if (this.#pending.size >= this.#maxPendingKeys) {
-                throw new Error("Too many keys wait for their root");
-            }
-            const entries = deltas.map(([key, delta]) => ({ key, delta }));
-            await this.#buffer(route, entries, (pending, { key, delta }) => this.#combine(key, pending, delta));
-            return;
+            return this.#budget.run(async (work) => {
+                this.#load();
+                if (this.#pending.size >= this.#maxPendingKeys) {
+                    work.reject("Too many keys wait for their root");
+                }
+                const entries = deltas.map(([key, delta]) => ({ key, delta }));
+                await this.#buffer(route, entries, (pending, { key, delta }) => this.#combine(key, pending, delta));
+            });
         }
         const { kv } = this.#ctx.storage;
         this.#ctx.storage.transactionSync(() => {
@@ -218,6 +227,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 kv.put<Box<State>>(this.#stateKey(key), { v: this.#operators.apply(state, delta, key) });
             }
         });
+        return { ok: true, value: undefined, cost: 1 };
     }
 
     /** Returns the value of a key, on its root. Call it from `reduceGet()`. */
@@ -246,7 +256,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         return this.#flushing;
     }
 
-    /** Sends one batch to the parent shard, or to each root. */
+    /** Sends one batch to a shard of a lower level, or to each root. */
     async #sendPending(): Promise<void> {
         const route = this.#route;
         if (!route) {
@@ -255,14 +265,12 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
 
         // Everything up to the first `await` sees the same pending deltas. Later writes are for the next flush.
         const now = Date.now();
-        const parent = parentShard(route.shard);
+        const numBelow = numShardsBelow(route.shard);
         const batches = new Map<string, Map<string, Delta>>();
         let isBatchFull = false;
         for (const [key, delta] of this.#pending) {
             const target =
-                parent === undefined
-                    ? `${route.group}-root-${shardForKey(key, route.numRootShards)}`
-                    : `${route.group}-ingest-${parent}`;
+                numBelow === 0 ? `${route.group}-root-${shardForKey(key, route.numRootShards)}` : LOWER_LEVELS;
             if ((this.#failing.get(target)?.retryAt ?? 0) > now) {
                 continue;
             }
@@ -280,7 +288,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
         }
 
-        await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, parent, target, batch)));
+        await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, numBelow, target, batch)));
 
         // The writes that arrived during the flush have set a timer. The rest of the deltas need one here.
         const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
@@ -290,28 +298,37 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
     }
 
-    /** Sends one batch. The deltas go back to `#pending` when the call fails. */
-    async #send(
-        route: ReducerRoute,
-        parent: number | undefined,
-        target: string,
-        batch: Map<string, Delta>,
-    ): Promise<void> {
+    /** Sends one batch. The deltas go back to `#pending` when no Durable Object takes them. */
+    async #send(route: ReducerRoute, numBelow: number, target: string, batch: Map<string, Delta>): Promise<void> {
         let isDelivered = false;
         try {
-            const { locationHint } = route;
-            const stub = stubByName(this.#namespace, target, { locationHint }) as unknown as ShardedReducerDOTarget<
-                Input,
-                Delta,
-                State
-            >;
-            // The runtime retries a call that did not reach the Durable Object. After another error, a later flush retries.
-            await stub.reduceMerge({
-                route: parent === undefined ? undefined : { ...route, shard: parent },
-                deltas: [...batch],
-            });
-            isDelivered = true;
-            this.#failing.delete(target);
+            const { group, locationHint, maxUnitsPerSecondPerShard } = route;
+            const merge = (stub: unknown, message: ReducerMergeMessage<Delta>) =>
+                (stub as ShardedReducerDOTarget<Input, Delta, State>).reduceMerge(message);
+            const deltas = [...batch];
+            let result: WorkResult<void>;
+            if (numBelow === 0) {
+                result = await merge(stubByName(this.#namespace, target, { locationHint }), { deltas });
+            } else {
+                // The same group that the callers use, but with a fixed width. So its shards have the same counts of units.
+                const lowerLevels = new ElasticShardedDO(this.#namespace, {
+                    shardGroupName: `${group}-ingest`,
+                    maxUnitsPerSecondPerShard,
+                    rateLimit: this.#rateLimit,
+                    minShards: numBelow,
+                    maxShards: numBelow,
+                    maxAttempts: 2,
+                    idempotent: false,
+                    shardGetOptionsFn: () => ({ locationHint }),
+                });
+                result = await lowerLevels.call((stub, shard) => merge(stub, { route: { ...route, shard }, deltas }));
+            }
+            isDelivered = result.ok;
+            if (isDelivered) {
+                this.#failing.delete(target);
+            } else {
+                this.#failing.set(target, { failures: 0, retryAt: Date.now() + route.flushIntervalMs });
+            }
         } catch (error) {
             const failures = (this.#failing.get(target)?.failures ?? 0) + 1;
             const backoffMs = Math.min(route.flushIntervalMs * 2 ** failures, MAX_BACKOFF_MS);
@@ -489,7 +506,8 @@ export class ShardedReducerDO<T extends ShardedReducerDOTarget<any, any, any>, I
         if (!group) {
             throw new Error("Invalid shard group name, must not be empty or only whitespace");
         }
-        this.#route = { group, numRootShards, flushIntervalMs, locationHint };
+        const { maxUnitsPerSecondPerShard } = ingest;
+        this.#route = { group, numRootShards, flushIntervalMs, locationHint, maxUnitsPerSecondPerShard };
         this.ingest = new ElasticShardedDO(namespace, {
             idempotent: false,
             shardGetOptionsFn: () => ({ locationHint }),
