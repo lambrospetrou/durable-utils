@@ -27,6 +27,8 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  * - The reducer must be pure, associative, and commutative, because the deltas arrive in any order and grouping.
  * - A root can apply a delta two times, when a call fails after the root applied it. Use an idempotent reducer, such as
  *   max or set union, when this is not acceptable.
+ * - A key that its root cannot take, for example because its value is more than the 8 MB limit of the storage, waits and tries
+ *   again until the root takes it. It does not delay the other keys.
  * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop up to 16 ingest shards, and 2 above.
  */
 
@@ -66,12 +68,15 @@ export interface ReducerMergeMessage<Delta> {
     deltas: [key: string, delta: Delta][];
 }
 
+/** A delta that the Durable Object did not take, for example because the value is too large for its storage. */
+export type RefusedDelta = [key: string, error: string];
+
 /**
  * The RPC methods of your Durable Object class. Each one calls the method of `ShardedReducerDOPeer` with the same purpose.
  */
 export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> extends Rpc.DurableObjectBranded {
     reduceIngest(msg: ReducerIngestMessage<Input>): Promise<WorkResult<void>>;
-    reduceMerge(msg: ReducerMergeMessage<Delta>): Promise<WorkResult<void>>;
+    reduceMerge(msg: ReducerMergeMessage<Delta>): Promise<WorkResult<RefusedDelta[]>>;
     reduceGet(key: string): Promise<State | undefined>;
 }
 
@@ -82,7 +87,7 @@ export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> ext
 export interface ReducerOperators<Input, Delta = Input, State = Delta> {
     /** Adds a write to the delta of its key. Return `undefined` to drop the write. An error rejects the full `send()`. */
     ingest: (delta: Delta | undefined, input: Input, key: string) => Delta | undefined;
-    /** Merges two deltas of a key. */
+    /** Merges two deltas of a key. It must not throw. */
     combine: (a: Delta, b: Delta, key: string) => Delta;
     /** Adds a delta to the value of a key. */
     apply: (state: State | undefined, delta: Delta, key: string) => State;
@@ -164,8 +169,8 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #pending = new Map<string, Delta>();
     /** The deltas of the flush that runs now. Storage has `combine(inflight, pending)` for each key. */
     #inflight = new Map<string, Delta>();
-    /** The targets that failed or rejected the last call. */
-    #failing = new Map<string, { failures: number; retryAt: number }>();
+    /** The targets that failed or rejected the last call, and `<target>/<key>` for each key that its target refused. */
+    #failing = new Map<string, { failures: number; retryAt: number; maxKeys?: number }>();
 
     constructor(
         ctx: DurableObjectState,
@@ -205,30 +210,41 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 work.reject("Too many keys wait for their root");
             }
             work.charge(writes.length);
-            await this.#buffer(route, writes, (delta, { value, key }) => this.#operators.ingest(delta, value, key));
+            await this.#prepare(route);
+            this.#buffer(writes, (delta, { value, key }) => this.#operators.ingest(delta, value, key));
         });
     }
 
     /** Takes the deltas of another Durable Object of the group. Call it from `reduceMerge()`. */
-    async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<WorkResult<void>> {
+    async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<WorkResult<RefusedDelta[]>> {
+        /** One delta that fails must not stop the others. */
+        const takeEach = (take: (key: string, delta: Delta) => void): RefusedDelta[] =>
+            deltas.flatMap(([key, delta]) => {
+                try {
+                    take(key, delta);
+                    return [];
+                } catch (error) {
+                    return [[key, String(error)]];
+                }
+            });
         if (route) {
             return this.#budget.run(async (work) => {
                 this.#load();
                 if (this.#pending.size >= this.#maxPendingKeys) {
                     work.reject("Too many keys wait for their root");
                 }
-                const entries = deltas.map(([key, delta]) => ({ key, delta }));
-                await this.#buffer(route, entries, (pending, { key, delta }) => this.#combine(key, pending, delta));
+                await this.#prepare(route);
+                return takeEach((key, delta) =>
+                    this.#buffer([{ key }], (pending) => this.#combine(key, pending, delta)),
+                );
             });
         }
         const { kv } = this.#ctx.storage;
-        this.#ctx.storage.transactionSync(() => {
-            for (const [key, delta] of deltas) {
-                const state = kv.get<Box<State>>(this.#stateKey(key))?.v;
-                kv.put<Box<State>>(this.#stateKey(key), { v: this.#operators.apply(state, delta, key) });
-            }
+        const value = takeEach((key, delta) => {
+            const state = kv.get<Box<State>>(this.#stateKey(key))?.v;
+            kv.put<Box<State>>(this.#stateKey(key), { v: this.#operators.apply(state, delta, key) });
         });
-        return { ok: true, value: undefined, cost: 1 };
+        return { ok: true, value, cost: 1 };
     }
 
     /** Returns the value of a key, on its root. Call it from `reduceGet()`. */
@@ -266,30 +282,41 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
 
         // Everything up to the first `await` sees the same pending deltas. Later writes are for the next flush.
         const now = Date.now();
-        const batches = new Map<string, Map<string, Delta>>();
+        const batches = new Map<string, { target: string; deltas: Map<string, Delta> }>();
         let isBatchFull = false;
         for (const [key, delta] of this.#pending) {
             const target = route.viaMergeShard
                 ? `${route.group}-merge`
                 : `${route.group}-root-${shardForKey(key, route.numRootShards)}`;
-            if ((this.#failing.get(target)?.retryAt ?? 0) > now) {
+            // A key that its target refused goes alone, so that it cannot delay the other keys.
+            const keyLane = `${target}/${key}`;
+            const lane = this.#failing.has(keyLane) ? keyLane : target;
+            const { maxKeys = this.#maxKeysPerBatch, retryAt = 0 } = this.#failing.get(lane) ?? {};
+            if (retryAt > now) {
                 continue;
             }
-            const batch = batches.get(target) ?? new Map<string, Delta>();
-            if (batch.size >= this.#maxKeysPerBatch) {
+            const batch = batches.get(lane) ?? { target, deltas: new Map<string, Delta>() };
+            if (batch.deltas.size >= maxKeys) {
                 isBatchFull = true;
                 continue;
             }
-            batches.set(target, batch.set(key, delta));
+            batch.deltas.set(key, delta);
+            batches.set(lane, batch);
         }
-        for (const batch of batches.values()) {
-            for (const [key, delta] of batch) {
+        // No delta goes there now, for example because the number of roots changed. Its time in the past must not start a flush.
+        for (const [lane, { retryAt }] of this.#failing) {
+            if (retryAt <= now && !batches.has(lane)) {
+                this.#failing.delete(lane);
+            }
+        }
+        for (const { deltas } of batches.values()) {
+            for (const [key, delta] of deltas) {
                 this.#inflight.set(key, delta);
                 this.#pending.delete(key);
             }
         }
 
-        await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, target, batch)));
+        await Promise.all(Array.from(batches, ([lane, { target, deltas }]) => this.#send(route, lane, target, deltas)));
 
         // The writes that arrived during the flush have set a timer. The rest of the deltas need one here.
         const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
@@ -299,11 +326,27 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
     }
 
-    /** Sends one batch. The deltas go back to `#pending` when no Durable Object takes them. */
-    async #send(route: ReducerRoute, target: string, batch: Map<string, Delta>): Promise<void> {
-        let isDelivered = false;
+    /** Sends one batch. The deltas that no Durable Object takes go back to `#pending`. */
+    async #send(route: ReducerRoute, lane: string, target: string, batch: Map<string, Delta>): Promise<void> {
+        const { locationHint, viaMergeShard, flushIntervalMs } = route;
+        const failed = (failedLane: string, error: unknown) => {
+            const failures = (this.#failing.get(failedLane)?.failures ?? 0) + 1;
+            const backoffMs = Math.min(flushIntervalMs * 2 ** failures, MAX_BACKOFF_MS);
+            this.#failing.set(failedLane, {
+                failures,
+                retryAt: Date.now() + backoffMs * (0.5 + Math.random() / 2),
+                // Fewer keys in the next call, because all of them can be too large for one call.
+                maxKeys: Math.max(1, Math.floor(batch.size / 2)),
+            });
+            console.error({
+                message: "ShardedReducerDO: a flush failed",
+                target: failedLane,
+                failures,
+                error: String(error),
+            });
+        };
+        let delivered: string[] = [];
         try {
-            const { locationHint, viaMergeShard } = route;
             const merge = (stub: unknown, toRoute?: ReducerRoute) =>
                 (stub as ShardedReducerDOTarget<Input, Delta, State>).reduceMerge({
                     route: toRoute,
@@ -322,45 +365,37 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                       shardGetOptionsFn: () => ({ locationHint }),
                   }).call((stub) => merge(stub, { ...route, viaMergeShard: false }))
                 : await merge(stubByName(this.#namespace, target, { locationHint }));
-            isDelivered = result.ok;
-            if (isDelivered) {
-                this.#failing.delete(target);
+            if (result.ok) {
+                const refused = new Map(result.value);
+                delivered = [...batch.keys()].filter((key) => !refused.has(key));
+                if (lane === target || refused.size === 0) {
+                    this.#failing.delete(lane);
+                }
+                refused.forEach((error, key) => failed(`${target}/${key}`, error));
             } else {
-                this.#failing.set(target, { failures: 0, retryAt: Date.now() + route.flushIntervalMs });
+                const maxKeys = this.#failing.get(lane)?.maxKeys;
+                this.#failing.set(lane, { failures: 0, retryAt: Date.now() + flushIntervalMs, maxKeys });
             }
         } catch (error) {
-            const failures = (this.#failing.get(target)?.failures ?? 0) + 1;
-            const backoffMs = Math.min(route.flushIntervalMs * 2 ** failures, MAX_BACKOFF_MS);
-            this.#failing.set(target, { failures, retryAt: Date.now() + backoffMs * (0.5 + Math.random() / 2) });
-            console.error({
-                message: "ShardedReducerDO: a flush failed",
-                target,
-                failures,
-                error: String(error),
-            });
+            failed(lane, error);
         }
+        const isDelivered = new Set(delivered);
         for (const [key, delta] of batch) {
             this.#inflight.delete(key);
-            if (!isDelivered) {
+            if (!isDelivered.has(key)) {
                 this.#pending.set(key, this.#combine(key, delta, this.#pending.get(key)));
             }
         }
-        if (isDelivered) {
-            try {
-                this.#persist(batch.keys(), this.#pending);
-            } catch (error) {
-                // The deltas stay in storage, so the next instance sends them again.
-                console.error({ message: "ShardedReducerDO: a cleanup failed", target, error: String(error) });
-            }
+        try {
+            this.#persist(delivered, this.#pending);
+        } catch (error) {
+            // The deltas stay in storage, so the next instance sends them again.
+            console.error({ message: "ShardedReducerDO: a cleanup failed", target, error: String(error) });
         }
     }
 
-    /** Adds the entries to the pending deltas, all of them or none. */
-    async #buffer<E extends { key: string }>(
-        route: ReducerRoute,
-        entries: E[],
-        fold: (delta: Delta | undefined, entry: E) => Delta | undefined,
-    ): Promise<void> {
+    /** Stores what a delta needs before it can wait in this Durable Object. */
+    async #prepare(route: ReducerRoute): Promise<void> {
         if (JSON.stringify(route) !== JSON.stringify(this.#route)) {
             if (this.#durable) {
                 this.#ctx.storage.kv.put(`${this.#prefix}route`, route);
@@ -369,6 +404,13 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         // Before the deltas, so that a delta in storage never waits without an alarm.
         await this.#ensureAlarm();
+    }
+
+    /** Adds the entries to the pending deltas, all of them or none. */
+    #buffer<E extends { key: string }>(
+        entries: E[],
+        fold: (delta: Delta | undefined, entry: E) => Delta | undefined,
+    ): void {
         const updates = new Map<string, Delta>();
         for (const entry of entries) {
             const { key } = entry;
@@ -382,7 +424,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             this.#pending.set(key, delta);
         }
         if (updates.size > 0) {
-            this.#setTimer(Date.now() + route.flushIntervalMs);
+            this.#setTimer(Date.now() + this.#route!.flushIntervalMs);
         }
     }
 

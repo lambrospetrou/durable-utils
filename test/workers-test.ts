@@ -116,6 +116,11 @@ abstract class ReducerDO<Input, Delta, State>
         ]);
     }
 
+    /** The keys of the deltas in storage. */
+    waitingKeys(): string[] {
+        return this.storedDeltas().map(([key]) => key);
+    }
+
     /** The number of keys in storage. */
     storageSize(): number {
         return [...this.ctx.storage.kv.list()].length;
@@ -140,6 +145,10 @@ abstract class ReducerDO<Input, Delta, State>
         await this.#hold.promise;
         if (this.#failMerges) throw new Error("simulated merge error");
         return this.peer.merge(msg);
+    }
+
+    async reduceDelete(key: string) {
+        return this.peer.delete(key);
     }
 
     async reduceGet(key: string) {

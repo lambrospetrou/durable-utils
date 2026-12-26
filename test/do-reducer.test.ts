@@ -135,6 +135,84 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await until(async () => expect(await smaller.get("k")).toBe(sent + 1));
     });
 
+    it("should not flush without end after the number of roots changes while a root fails", async ({ expect }) => {
+        const o = options();
+        const [, key] = keysForRoots(2);
+        const before = new ShardedReducerDO(env.CounterReducerDO, { ...o, numRootShards: 2 });
+        const after = new ShardedReducerDO(env.CounterReducerDO, { ...o, numRootShards: 1 });
+        await before.roots.one(key!, (root) => root.configure({ failMerges: true }));
+        await before.send([{ key: key!, value: 1 }]);
+        await until(async () =>
+            expect(await before.roots.one(key!, async (root) => (await root.calls()).merge)).toBeGreaterThan(0),
+        );
+        await after.send([{ key: key!, value: 1 }]);
+        await until(async () => expect(await after.get(key!)).toBe(2));
+
+        // The Durable Objects run in the isolate of the test, so they use the same function.
+        const timers = vi.spyOn(globalThis, "setTimeout");
+        try {
+            await scheduler.wait(500);
+            expect(timers.mock.calls.filter(([, ms]) => ms !== undefined && ms <= 0).length).toBeLessThan(5);
+        } finally {
+            timers.mockRestore();
+        }
+    });
+
+    describe("with values that are too large", () => {
+        const usage = () => new ShardedReducerDO(env.ApiUsageReducerDO, options());
+        /** The path is a part of the value, so each different path makes the value of the customer larger. */
+        const log = (customerId: string, path: string) => ({
+            key: customerId,
+            value: { customerId, clientId: "c", path, status: 200, bytes: 1, latencyMs: 1, userAgent: "x" },
+        });
+
+        it("should only keep the key that its root cannot store", async ({ expect }) => {
+            const group = usage();
+            const shard = group.ingest.stub(0);
+            await group.send([log("big", "a".repeat(3_000_000))]);
+            await until(async () => expect((await group.get("big"))?.requests).toBe(1));
+            await group.send([log("big", "b".repeat(3_000_000)), log("good", "/a")]);
+            await until(async () => expect((await group.get("good"))?.requests).toBe(1));
+            await group.send([log("good", "/b")]);
+            await until(async () => expect((await group.get("good"))?.requests).toBe(2));
+            expect((await group.get("big"))?.requests).toBe(1);
+            expect(await shard.waitingKeys()).toEqual(["big"]);
+
+            // The delta is not lost: the root takes it when it has space.
+            await group.roots.one("big", (root) => root.reduceDelete("big"));
+            await until(async () => expect((await group.get("big"))?.requests).toBe(1), 15_000);
+            expect(await shard.waitingKeys()).toEqual([]);
+        });
+
+        it("should only keep the key that a merge shard cannot store", async ({ expect }) => {
+            const { shardGroupName: name } = options();
+            const stub = (shard: string) => env.ApiUsageReducerDO.getByName(`${name}-${shard}`);
+            const send = (shard: string, viaMergeShard: boolean, writes: ReturnType<typeof log>[]) =>
+                stub(shard).reduceIngest({
+                    route: { group: name, numRootShards: 1, flushIntervalMs: 20, viaMergeShard },
+                    writes,
+                });
+            // All the merge shards that the sender can pick have a large delta that waits for the root.
+            await stub("root-0").configure({ failMerges: true });
+            for (let i = 0; i < 16; i++) {
+                await send(`merge-${i}`, false, [log("big", "a".repeat(4_500_000))]);
+            }
+            await send("ingest-16", true, [log("big", "b".repeat(4_500_000)), log("good", "/a")]);
+            await until(async () => expect(await stub("ingest-16").waitingKeys()).toEqual(["big"]));
+        });
+
+        it("should send fewer keys when all of them are too large for one call", async ({ expect }) => {
+            // The writes wait for each other in one flush. They are more than 32 MiB, which is the limit of one call.
+            const group = new ShardedReducerDO(env.ApiUsageReducerDO, options({ flushIntervalMs: 4_000 }));
+            const keys = Array.from({ length: 10 }, (_, i) => `key-${i}`);
+            for (const key of keys) await group.send([log(key, "a".repeat(3_700_000))]);
+            expect(await group.get("key-0")).toBeUndefined();
+            for (const key of keys) {
+                await until(async () => expect((await group.get(key))?.requests).toBe(1), 15_000);
+            }
+        });
+    });
+
     it("should flush with the timer, and set one alarm for many flushes", async ({ expect }) => {
         const group = counter();
         const shard = group.ingest.stub(0);
