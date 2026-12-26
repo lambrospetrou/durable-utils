@@ -15,13 +15,15 @@ interface BenchEnv {
     BENCH_TOKEN?: string;
 }
 
-/** The time of a write, in ms. */
+/** The time of a write, in ms. For the key `IDS_KEY`, it is the ID of a send, which is less than 0. */
 type Input = number;
 /** The number of writes for each 10 ms of write time. */
 type Delta = Map<number, number>;
 /** The number of writes for each second of write time, and for each 10 ms of delay from the write to the root. */
 type State = Map<number, Map<number, number>>;
 
+/** Its state has the number of times that each send arrived. */
+const IDS_KEY = "ids";
 const BUCKET_MS = 10;
 const MAX_UNITS_PER_SECOND = 400;
 const RATE_LIMIT = 50_000;
@@ -39,6 +41,23 @@ function memoryState(ctx: DurableObjectState): DurableObjectState {
     };
     const storage = { kv, transactionSync: <T>(fn: () => T) => fn() };
     return { id: ctx.id, storage } as unknown as DurableObjectState;
+}
+
+/** The real storage of the peer. It counts the operations that write a row. */
+function countedState(ctx: DurableObjectState, onWrite: () => void): DurableObjectState {
+    const { storage } = ctx;
+    const kv = {
+        get: (key: string) => storage.kv.get(key),
+        list: (options: SyncKvListOptions) => storage.kv.list(options),
+        put: (key: string, value: unknown) => (onWrite(), storage.kv.put(key, value)),
+        delete: (key: string) => (onWrite(), storage.kv.delete(key)),
+    };
+    const counted = {
+        kv,
+        transactionSync: <T>(fn: () => T) => storage.transactionSync(fn),
+        setAlarm: (at: number) => (onWrite(), storage.setAlarm(at)),
+    };
+    return { id: ctx.id, storage: counted } as unknown as DurableObjectState;
 }
 
 /** The failed flushes of this isolate, for each group. The Durable Objects of an isolate share it. */
@@ -70,6 +89,10 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         rejectedMerges: 0,
         peakMergesPerSecond: 0,
         hot: 0,
+        rowWrites: 0,
+        alarms: 0,
+        /** The deltas that the instance before this one left in storage. */
+        recovered: 0,
     };
     #second = { id: 0, merges: 0 };
     /** From the name of the group: `B<blocks for each merge>-T<blocks for each merge in a root>-`. */
@@ -78,19 +101,23 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         ?.slice(1)
         .map(Number) ?? [0, 0];
     #keepAlive?: ReturnType<typeof setTimeout>;
-    #keys = new Set<string>();
+    #isDurable = /-durable-/.test(this.ctx.id.name ?? "");
+    #state = this.#isDurable ? countedState(this.ctx, () => this.#stats.rowWrites++) : memoryState(this.ctx);
 
-    #peer = new ShardedReducerDOPeer<Input, Delta, State>(memoryState(this.ctx), this.env.REDUCER, {
+    #peer = new ShardedReducerDOPeer<Input, Delta, State>(this.#state, this.env.REDUCER, {
         reducer: {
-            ingest: (delta, at) => add(new Map(delta), Math.floor(at / BUCKET_MS), 1),
+            ingest: (delta, at) => add(new Map(delta), at < 0 ? at : Math.floor(at / BUCKET_MS), 1),
             combine: (a, b) => {
                 const result = new Map(a);
                 b.forEach((count, bucket) => add(result, bucket, count));
                 return result;
             },
-            // It changes the state, because the state is only in memory, and only here.
+            // It changes the state, because no other code uses it.
             apply: (state = new Map(), delta, key) => {
-                this.#keys.add(key);
+                if (key === IDS_KEY) {
+                    delta.forEach((count, id) => state.set(id, add(state.get(id) ?? new Map(), 0, count)));
+                    return state;
+                }
                 const now = Date.now();
                 delta.forEach((count, bucket) => {
                     const at = bucket * BUCKET_MS;
@@ -112,8 +139,15 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
             },
             limit: RATE_LIMIT,
         },
-        durability: "memory",
+        durability: this.#isDurable ? "storage" : "memory",
     });
+
+    constructor(ctx: DurableObjectState, env: BenchEnv) {
+        super(ctx, env);
+        if (this.#isDurable) {
+            this.#stats.recovered = [...ctx.storage.kv.list({ prefix: "__du_reducer:p:" })].length;
+        }
+    }
 
     /** Without a timer, an idle Durable Object loses the counters. */
     #stayInMemory() {
@@ -144,6 +178,21 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         return this.#peer.get(key);
     }
 
+    async alarm() {
+        this.#stayInMemory();
+        this.#stats.alarms++;
+        await this.#peer.alarm();
+    }
+
+    crash() {
+        this.ctx.abort("The benchmark stopped this Durable Object");
+    }
+
+    async clean() {
+        await this.ctx.storage.deleteAlarm();
+        await this.ctx.storage.deleteAll();
+    }
+
     stats() {
         isolateId ??= crypto.randomUUID();
         const group = this.ctx.id.name!.replace(/-(root|ingest|merge)-\d+$/, "");
@@ -158,17 +207,22 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
         return burn(blocks);
     }
 
-    /** The delays of all the keys of this root, for each second of write time. */
-    delays(): [second: number, [bucket: number, count: number][]][] {
+    /** The delays of these keys of this root, for each second of write time. */
+    delays(keys: number): [second: number, [bucket: number, count: number][]][] {
         const total: State = new Map();
-        for (const key of this.#keys) {
-            this.#peer.get(key)?.forEach((delays, second) => {
+        for (let i = 0; i < keys; i++) {
+            this.#peer.get(`k${i}`)?.forEach((delays, second) => {
                 const sum = total.get(second) ?? new Map<number, number>();
                 delays.forEach((count, bucket) => add(sum, bucket, count));
                 total.set(second, sum);
             });
         }
         return [...total].map(([second, delays]) => [second, [...delays]]);
+    }
+
+    /** The number of times that each send arrived. */
+    ids(): [id: number, count: number][] {
+        return [...(this.#peer.get(IDS_KEY) ?? [])].map(([id, counts]) => [id, counts.get(0)!]);
     }
 
     async colo() {
@@ -187,6 +241,7 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
         Number(params.get(name)),
     ) as [number, number, number, number];
     const startAt = Number(params.get("startAt"));
+    const ids: number[] = [];
     const shards = new Set<number>();
     const latencies = new Map<number, number>();
     /** The number of errors for each second of the run. */
@@ -200,6 +255,8 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
                 key: `k${Math.floor(Math.random() * keys)}`,
                 value: at,
             }));
+            const id = -Math.ceil(Math.random() * 2 ** 52);
+            if (params.has("ids")) writes.push({ key: IDS_KEY, value: id });
             const reply = await group.send(writes, {
                 shouldRetry: (_error, _attempt, shard) => {
                     add(failedShards, shard, 1);
@@ -209,6 +266,7 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
             result.attempts += reply.attempts;
             if (reply.ok) {
                 result.accepted += batch;
+                if (params.has("ids")) ids.push(id);
                 shards.add(reply.shard);
                 add(latencies, Date.now() - at, 1);
             } else {
@@ -232,6 +290,7 @@ async function load(group: ShardedReducerDO<BenchReducerDO>, params: URLSearchPa
     await Promise.all(pending);
     return {
         ...result,
+        ids,
         shards: [...shards],
         latencies: [...latencies],
         errorSeconds: [...errorSeconds],
@@ -250,8 +309,8 @@ async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
             "merge",
             Array.from({ length: 8 }, (_, i) => id + i),
         );
-        merge.push(...next.filter(({ merges, rejectedMerges }) => merges + rejectedMerges > 0));
-        if (next.every(({ merges }) => merges === 0)) break;
+        merge.push(...next.filter(({ merges, rejectedMerges, recovered }) => merges + rejectedMerges + recovered > 0));
+        if (next.every(({ merges, recovered }) => merges + recovered === 0)) break;
     }
     const colos = await Promise.all(
         ["root-0", ...ingest.slice(0, 5).map(({ id }) => `ingest-${id}`)].map((shard) =>
@@ -293,7 +352,27 @@ export default {
                 return Response.json(ms);
             }
             case "/delays":
-                return Response.json(await env.REDUCER.getByName(`${name}-root-0`).delays());
+                return Response.json(await env.REDUCER.getByName(`${name}-root-0`).delays(Number(params.get("keys"))));
+            case "/ids":
+                return Response.json(await env.REDUCER.getByName(`${name}-root-0`).ids());
+            case "/crash":
+            case "/clean": {
+                // `shards` ingest shards, the first 32 merge shards, and the root.
+                const names = [
+                    ...Array.from({ length: Number(params.get("shards")) }, (_, id) => `ingest-${id}`),
+                    ...Array.from({ length: 32 }, (_, id) => `merge-${id}`),
+                    "root-0",
+                ];
+                const stubs = names.map((shard) => env.REDUCER.getByName(`${name}-${shard}`));
+                if (url.pathname === "/clean") {
+                    await Promise.all(stubs.map((stub) => stub.clean()));
+                } else {
+                    await scheduler.wait(Math.max(0, Number(params.get("at")) - Date.now()));
+                    // Each call fails, because the Durable Object stops.
+                    await Promise.allSettled(stubs.map((stub) => stub.crash()));
+                }
+                return Response.json(names.length);
+            }
             case "/stats":
                 return Response.json(await stats(env, name, params));
             default:
