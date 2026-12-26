@@ -12,13 +12,16 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  *
  * ```text
  * send() ──> ingest-0..W   ElasticShardedDO: any shard takes any write, and W follows the traffic
- *             │  ↑ │ alarm   one delta for each key
+ *             │  ↑ │ timer   one delta for each key
  *             │  └─┘         the shards from 16 send to a shard with a smaller number, which merges the deltas
  *             └──────────> root-0..R-1   StaticShardedDO: hash(key) % R, has the value <── get()
  * ```
  *
  * An ingest shard only has deltas that are on their way to a root. So the number of ingest shards can change at any time,
- * and a shard that gets no new writes sends the rest of its deltas on its own alarm.
+ * and a shard that gets no new writes sends the rest of its deltas on its own timer.
+ *
+ * A timer in memory starts each flush, because an alarm costs a request and a row. The alarm is only for the deltas in storage
+ * of a Durable Object that stopped before its timer.
  *
  * - The reducer must be pure, associative, and commutative, because the deltas arrive in any order and grouping.
  * - A root can apply a delta two times, when a call fails after the root applied it. Use an idempotent reducer, such as
@@ -32,6 +35,8 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
 
 /** The longest wait before the next send to a Durable Object that fails. */
 const MAX_BACKOFF_MS = 10_000;
+/** The alarm is this much later than the flush. While there is traffic, the Durable Object runs one alarm in this time. */
+const FALLBACK_ALARM_MS = 5_000;
 
 /** Where the deltas go. It travels with each message, because a Durable Object cannot get options when it starts. */
 export interface ReducerRoute {
@@ -93,7 +98,7 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
 
     /**
      * - `storage`: a write is in storage before `send()` returns, until the next Durable Object has it.
-     * - `memory`: a write is only in memory until it is in the root. A restart loses it, but it writes no rows.
+     * - `memory`: a write is only in memory until it is in the root. A restart loses it, but the ingest shards write no rows and set no alarm.
      *
      * The value in a root is always in storage. Defaults to `storage`.
      */
@@ -142,8 +147,12 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
 
     #isLoaded = false;
     #route?: ReducerRoute;
-    /** The time of the alarm that this instance set. */
-    #alarmAt = Infinity;
+    /** This instance set an alarm that did not run yet. */
+    #hasAlarm = false;
+    #timer?: ReturnType<typeof setTimeout>;
+    #timerAt = Infinity;
+    /** The last flush. The next one waits for it. */
+    #flushing: Promise<void> = Promise.resolve();
     /** The deltas that wait for the next flush. */
     #pending = new Map<string, Delta>();
     /** The deltas of the flush that runs now. Storage has `combine(inflight, pending)` for each key. */
@@ -221,10 +230,24 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         return this.#ctx.storage.kv.delete(this.#stateKey(key));
     }
 
-    /** Sends the deltas to the parent shard or the roots. Call it from `alarm()`. */
+    /** Sends the deltas that the instance before this one left in storage. Call it from `alarm()`. */
     async alarm(): Promise<void> {
-        this.#alarmAt = Infinity;
+        this.#hasAlarm = false;
         this.#load();
+        await this.#flush();
+        if (this.#pending.size > 0 || this.#inflight.size > 0) {
+            await this.#ensureAlarm();
+        }
+    }
+
+    #flush(): Promise<void> {
+        const send = () => this.#sendPending();
+        this.#flushing = this.#flushing.then(send, send);
+        return this.#flushing;
+    }
+
+    /** Sends one batch to the parent shard, or to each root. */
+    async #sendPending(): Promise<void> {
         const route = this.#route;
         if (!route) {
             return;
@@ -259,11 +282,11 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
 
         await Promise.all(Array.from(batches, ([target, batch]) => this.#send(route, parent, target, batch)));
 
-        // The writes that arrived during the flush have set an alarm. The rest of the deltas need one here.
+        // The writes that arrived during the flush have set a timer. The rest of the deltas need one here.
         const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
         const nextAt = isBatchFull ? Date.now() : retryAt;
         if (nextAt < Infinity) {
-            await this.#setAlarm(nextAt);
+            this.#setTimer(nextAt);
         }
     }
 
@@ -282,7 +305,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 Delta,
                 State
             >;
-            // The runtime retries a call that did not reach the Durable Object. After another error, the next alarm retries.
+            // The runtime retries a call that did not reach the Durable Object. After another error, a later flush retries.
             await stub.reduceMerge({
                 route: parent === undefined ? undefined : { ...route, shard: parent },
                 deltas: [...batch],
@@ -302,7 +325,12 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
         }
         if (isDelivered) {
-            this.#persist(batch.keys(), this.#pending);
+            try {
+                this.#persist(batch.keys(), this.#pending);
+            } catch (error) {
+                // The deltas stay in storage, so the next instance sends them again.
+                console.error({ message: "ShardedReducerDO: a cleanup failed", target, error: String(error) });
+            }
         }
     }
 
@@ -312,12 +340,14 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         entries: E[],
         fold: (delta: Delta | undefined, entry: E) => Delta | undefined,
     ): Promise<void> {
-        // First the alarm, so that a delta never waits without one.
-        await this.#setAlarm(Date.now() + route.flushIntervalMs);
         if (JSON.stringify(route) !== JSON.stringify(this.#route)) {
-            this.#ctx.storage.kv.put(`${this.#prefix}route`, route);
+            if (this.#durable) {
+                this.#ctx.storage.kv.put(`${this.#prefix}route`, route);
+            }
             this.#route = route;
         }
+        // Before the deltas, so that a delta in storage never waits without an alarm.
+        await this.#ensureAlarm();
         const updates = new Map<string, Delta>();
         for (const entry of entries) {
             const { key } = entry;
@@ -329,6 +359,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         this.#persist(updates.keys(), updates);
         for (const [key, delta] of updates) {
             this.#pending.set(key, delta);
+        }
+        if (updates.size > 0) {
+            this.#setTimer(Date.now() + route.flushIntervalMs);
         }
     }
 
@@ -359,22 +392,38 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         const { kv } = this.#ctx.storage;
         this.#route = kv.get<ReducerRoute>(`${this.#prefix}route`);
         const prefix = this.#pendingKey("");
-        for (const [key, { v }] of kv.list<Box<Delta>>({ prefix })) {
+        for (const [key, { v }] of [...kv.list<Box<Delta>>({ prefix })]) {
             this.#pending.set(key.slice(prefix.length), v);
+            // The class used `storage` before. Nothing deletes these deltas later.
+            if (!this.#durable) {
+                kv.delete(key);
+            }
         }
         this.#isLoaded = true;
     }
 
-    /** Moves the alarm to an earlier time, and never to a later one. */
-    async #setAlarm(at: number): Promise<void> {
-        if (this.#alarmAt <= at) {
+    /** Starts a flush at this time, or earlier when a timer exists. */
+    #setTimer(at: number): void {
+        if (this.#timerAt <= at) {
             return;
         }
-        this.#alarmAt = at;
+        clearTimeout(this.#timer);
+        this.#timerAt = at;
+        this.#timer = setTimeout(() => {
+            this.#timerAt = Infinity;
+            void this.#flush();
+        }, at - Date.now());
+    }
+
+    async #ensureAlarm(): Promise<void> {
+        if (!this.#durable || this.#hasAlarm) {
+            return;
+        }
+        this.#hasAlarm = true;
         try {
-            await this.#ctx.storage.setAlarm(at);
+            await this.#ctx.storage.setAlarm(Date.now() + this.#route!.flushIntervalMs + FALLBACK_ALARM_MS);
         } catch (error) {
-            this.#alarmAt = Infinity;
+            this.#hasAlarm = false;
             throw error;
         }
     }

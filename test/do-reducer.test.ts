@@ -1,3 +1,4 @@
+import { runDurableObjectAlarm } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
 import { ShardedReducerDO, type ShardedReducerDOOptions } from "../src/do-reducer";
@@ -126,24 +127,52 @@ describe.concurrent("ShardedReducerDO", () => {
         await until(async () => expect(await smaller.get("k")).toBe(sent + 1));
     });
 
-    it("should keep the writes of a restart, or lose them with `memory`", async ({ expect }) => {
-        const durable = counter({ flushIntervalMs: 400 });
-        const memory = new ShardedReducerDO(env.MemoryCounterReducerDO, options({ flushIntervalMs: 400 }));
-        for (const [group, before, after] of [
-            [durable, [["k", 2]], 12],
-            [memory, [], 10],
-        ] as const) {
-            await group.send([{ key: "k", value: 2 }]);
-            expect(await group.ingest.stub(0).storedDeltas()).toEqual(before);
-            await group.ingest.stub(0).restart();
-            await group.send([{ key: "k", value: 10 }]);
-            await until(async () => expect(await group.get("k")).toBe(after));
+    it("should flush with the timer, and set one alarm for many flushes", async ({ expect }) => {
+        const group = counter();
+        const shard = group.ingest.stub(0);
+        const alarmTimes = new Set<number | null>();
+        for (let i = 1; i <= 5; i++) {
+            await group.send([{ key: "k", value: 1 }]);
+            await until(async () => expect(await group.get("k")).toBe(i));
+            alarmTimes.add(await shard.alarmTime());
         }
+        expect((await group.roots.one("k", (root) => root.calls())).merge).toBe(5);
+        expect((await shard.calls()).alarm).toBe(0);
+        expect([...alarmTimes]).toEqual([expect.any(Number)]);
+    });
+
+    it("should send the deltas in storage with the alarm after a crash", async ({ expect }) => {
+        // Only the test starts a flush.
+        const group = counter({ flushIntervalMs: 60_000 });
+        await group.send([{ key: "k", value: 2 }]);
+        // With `rejects`, the error of the RPC promise also becomes an unhandled rejection.
+        try {
+            await group.ingest.stub(0).crash();
+        } catch {}
+        expect((await group.ingest.stub(0).calls()).ingest).toBe(0);
+        expect(await group.ingest.stub(0).storedDeltas()).toEqual([["k", 2]]);
+        expect(await runDurableObjectAlarm(group.ingest.stub(0) as DurableObjectStub)).toBe(true);
+        expect(await group.get("k")).toBe(2);
+        expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
+        // Nothing waits, so there is no other alarm.
+        expect(await group.ingest.stub(0).alarmTime()).toBeNull();
+    });
+
+    it("should write nothing in the ingest shards with `memory`", async ({ expect }) => {
+        const group = new ShardedReducerDO(env.MemoryCounterReducerDO, options({ flushIntervalMs: 60_000 }));
+        await group.send([{ key: "k", value: 2 }]);
+        const shard = group.ingest.stub(0);
+        expect(await shard.storageSize()).toBe(0);
+        expect(await shard.alarmTime()).toBeNull();
+
+        const fast = new ShardedReducerDO(env.MemoryCounterReducerDO, options());
+        await fast.send([{ key: "k", value: 3 }]);
+        await until(async () => expect(await fast.get("k")).toBe(3));
     });
 
     it("should count the writes that arrive during a flush one time", async ({ expect }) => {
         const group = counter();
-        await group.roots.one("k", (root) => root.configure({ mergeDelayMs: 200 }));
+        await group.roots.one("k", (root) => root.configure({ holdMerges: true }));
         await group.send([{ key: "k", value: 1 }]);
         await until(async () => {
             expect((await group.roots.one("k", (root) => root.calls())).merge).toBe(1);
@@ -151,6 +180,7 @@ describe.concurrent("ShardedReducerDO", () => {
         await group.send([{ key: "k", value: 10 }]);
         // A restart now must lose neither the delta in flight nor the new write.
         expect(await group.ingest.stub(0).storedDeltas()).toEqual([["k", 11]]);
+        await group.roots.one("k", (root) => root.configure({ holdMerges: false }));
         await until(async () => expect(await group.get("k")).toBe(11));
         expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
     });

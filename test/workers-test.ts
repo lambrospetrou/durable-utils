@@ -68,14 +68,22 @@ abstract class ReducerDO<Input, Delta, State>
     implements ShardedReducerDOTarget<Input, Delta, State>
 {
     protected abstract peer: ShardedReducerDOPeer<Input, Delta, State>;
-    protected abstract makePeer(): ShardedReducerDOPeer<Input, Delta, State>;
+
+    constructor(ctx: DurableObjectState, env: Env) {
+        super(ctx, env);
+        this.#hold.resolve();
+    }
+
     #failMerges = false;
-    #mergeDelayMs = 0;
+    /** The merges wait for it. */
+    #hold = Promise.withResolvers<void>();
     #calls = { ingest: 0, merge: 0, alarm: 0 };
 
-    configure(options: { failMerges?: boolean; mergeDelayMs?: number }) {
+    configure(options: { failMerges?: boolean; holdMerges?: boolean }) {
         this.#failMerges = options.failMerges ?? false;
-        this.#mergeDelayMs = options.mergeDelayMs ?? 0;
+        this.#hold.resolve();
+        this.#hold = Promise.withResolvers<void>();
+        if (!options.holdMerges) this.#hold.resolve();
     }
 
     calls() {
@@ -91,9 +99,18 @@ abstract class ReducerDO<Input, Delta, State>
         ]);
     }
 
-    /** A new peer has the state that a new instance of the Durable Object has. */
-    restart() {
-        this.peer = this.makePeer();
+    /** The number of keys in storage. */
+    storageSize(): number {
+        return [...this.ctx.storage.kv.list()].length;
+    }
+
+    /** Removes the instance from memory, with its timers. */
+    crash() {
+        this.ctx.abort("simulated crash");
+    }
+
+    alarmTime() {
+        return this.ctx.storage.getAlarm();
     }
 
     async reduceIngest(msg: ReducerIngestMessage<Input>) {
@@ -103,7 +120,7 @@ abstract class ReducerDO<Input, Delta, State>
 
     async reduceMerge(msg: ReducerMergeMessage<Delta>) {
         this.#calls.merge++;
-        await scheduler.wait(this.#mergeDelayMs);
+        await this.#hold.promise;
         if (this.#failMerges) throw new Error("simulated merge error");
         return this.peer.merge(msg);
     }
@@ -119,36 +136,31 @@ abstract class ReducerDO<Input, Delta, State>
 }
 
 export class CounterReducerDO extends ReducerDO<number, number, number> {
-    protected peer = this.makePeer();
-    protected makePeer() {
-        return new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
-            reducer: (a, b) => a + b,
-            maxUnitsPerSecond: 1_000,
-            maxPendingKeys: 100,
-            maxKeysPerBatch: 10,
-        });
-    }
+    protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
+        reducer: (a, b) => a + b,
+        maxUnitsPerSecond: 1_000,
+        maxPendingKeys: 100,
+        maxKeysPerBatch: 10,
+    });
 }
 
 export class MemoryCounterReducerDO extends ReducerDO<number, number, number> {
-    protected peer = this.makePeer();
-    protected makePeer() {
-        return new ShardedReducerDOPeer<number>(this.ctx, this.env.MemoryCounterReducerDO, {
-            reducer: (a, b) => a + b,
-            maxUnitsPerSecond: 1_000,
-            durability: "memory",
-        });
-    }
+    protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.MemoryCounterReducerDO, {
+        reducer: (a, b) => a + b,
+        maxUnitsPerSecond: 1_000,
+        durability: "memory",
+    });
 }
 
 export class ApiUsageReducerDO extends ReducerDO<RequestLog, UsageDelta, UsageSummary> {
-    protected peer = this.makePeer();
-    protected makePeer() {
-        return new ShardedReducerDOPeer<RequestLog, UsageDelta, UsageSummary>(this.ctx, this.env.ApiUsageReducerDO, {
+    protected peer = new ShardedReducerDOPeer<RequestLog, UsageDelta, UsageSummary>(
+        this.ctx,
+        this.env.ApiUsageReducerDO,
+        {
             reducer: apiUsageOperators,
             maxUnitsPerSecond: 1_000,
-        });
-    }
+        },
+    );
 }
 
 export class ElasticDO extends DurableObject<Env> {
