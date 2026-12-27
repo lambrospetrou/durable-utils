@@ -113,7 +113,7 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
                 return result;
             },
             // It changes the state, because no other code uses it.
-            apply: (state = new Map(), delta, key) => {
+            applyToRoot: (state = new Map(), delta, key) => {
                 if (key === IDS_KEY) {
                     delta.forEach((count, id) => state.set(id, add(state.get(id) ?? new Map(), 0, count)));
                     return state;

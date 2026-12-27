@@ -198,7 +198,7 @@ export class CitiesReducerDO extends ReducerDO<string[], Set<string>, never> {
         reducer: {
             ingest: (delta, cities) => new Set([...(delta ?? []), ...cities]),
             combine: (a, b) => new Set([...a, ...b]),
-            apply: (_state: undefined, delta: Set<string>) => {
+            applyToRoot: (_state, delta) => {
                 const sql = this.#sql();
                 for (const city of delta) {
                     sql.exec("INSERT OR IGNORE INTO cities VALUES (?)", city);

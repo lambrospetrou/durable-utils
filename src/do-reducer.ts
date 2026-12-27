@@ -96,7 +96,7 @@ export interface ReducerOperators<Input, Delta = Input, State = Delta> {
      * has many rows, or is larger than one value can be. An error undoes all its writes, and the delta tries again later. Read
      * the tables with your own RPC method: `group.roots.one(key, (root) => root.yourMethod())`.
      */
-    apply: (state: State | undefined, delta: Delta, key: string) => State | undefined;
+    applyToRoot: (state: State | undefined, delta: Delta, key: string) => State | undefined;
 }
 
 export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta> {
@@ -202,7 +202,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         if (typeof reducer === "function") {
             const merge = reducer as (a: any, b: any) => any;
             const fold = (a: any, b: any) => (a === undefined ? b : merge(a, b));
-            this.#operators = { ingest: fold, combine: merge, apply: fold };
+            this.#operators = { ingest: fold, combine: merge, applyToRoot: fold };
         } else {
             this.#operators = reducer;
         }
@@ -248,7 +248,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         const { kv } = this.#ctx.storage;
         const value = takeEach((key, delta) => {
             this.#ctx.storage.transactionSync(() => {
-                const state = this.#operators.apply(kv.get<Box<State>>(this.#stateKey(key))?.v, delta, key);
+                const state = this.#operators.applyToRoot(kv.get<Box<State>>(this.#stateKey(key))?.v, delta, key);
                 if (state !== undefined) {
                     kv.put<Box<State>>(this.#stateKey(key), { v: state });
                 }

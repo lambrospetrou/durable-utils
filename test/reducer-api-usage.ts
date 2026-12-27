@@ -14,7 +14,7 @@
 // - Several mergeable accumulators in one value: counters, a fixed-bucket latency histogram (for percentiles), a
 //   HyperLogLog sketch (for an approximate count of unique clients), and per-endpoint counts.
 // - Derived fields: the root computes the error rate, the latency percentiles, the unique client estimate, and the
-//   top endpoints in `apply`, so that reads need no extra work.
+//   top endpoints in `applyToRoot`, so that reads need no extra work.
 //
 // All the accumulators are associative and commutative, as `ShardedReducerDOPeer` requires. The HyperLogLog
 // registers merge with `max`, which is also idempotent, so the unique client estimate is not affected by a delta that
@@ -192,5 +192,5 @@ export const apiUsageOperators: ReducerOperators<RequestLog, UsageDelta, UsageSu
     },
     combine: combineUsage,
     // The stored state includes the derived fields, which are recomputed from the merged accumulators.
-    apply: (state, delta) => summarizeUsage(state === undefined ? delta : combineUsage(state, delta)),
+    applyToRoot: (state, delta) => summarizeUsage(state === undefined ? delta : combineUsage(state, delta)),
 };
