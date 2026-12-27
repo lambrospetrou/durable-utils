@@ -1,0 +1,22 @@
+# A Worker that compares the layouts of `ShardedReducerDO` on the Cloudflare platform. See README.md.
+name = "durable-utils-reducer-bench"
+main = "./worker.ts"
+compatibility_date = "2026-08-22"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = false
+
+[durable_objects]
+bindings = [{ name = "REDUCER", class_name = "BenchReducerDO" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BenchReducerDO"]
+
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "717117"
+simple = { limit = 50_000, period = 10 }

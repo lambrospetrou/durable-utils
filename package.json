@@ -15,6 +15,10 @@
             "types": "./do-sharding.d.ts",
             "default": "./do-sharding.esm.js"
         },
+        "./do-reducer": {
+            "types": "./do-reducer.d.ts",
+            "default": "./do-reducer.esm.js"
+        },
         "./do-utils": {
             "types": "./do-utils.d.ts",
             "default": "./do-utils.esm.js"

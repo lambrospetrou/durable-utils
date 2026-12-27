@@ -133,3 +133,6 @@ dist
 
 # Wrangler
 .wrangler
+
+# The token of test/bench-reducer
+token.local
