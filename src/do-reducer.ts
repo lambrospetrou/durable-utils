@@ -82,15 +82,21 @@ export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> ext
 
 /**
  * The functions of a reducer that has different types for the writes, the deltas, and the value.
- * They must not change their arguments, and a delta or a value must not be `undefined`.
+ * They must not change their arguments.
  */
 export interface ReducerOperators<Input, Delta = Input, State = Delta> {
     /** Adds a write to the delta of its key. Return `undefined` to drop the write. An error rejects the full `send()`. */
     ingest: (delta: Delta | undefined, input: Input, key: string) => Delta | undefined;
     /** Merges two deltas of a key. It must not throw. */
     combine: (a: Delta, b: Delta, key: string) => Delta;
-    /** Adds a delta to the value of a key. */
-    apply: (state: State | undefined, delta: Delta, key: string) => State;
+    /**
+     * Adds a delta to the value of a key. Return `undefined` to store no value.
+     *
+     * It runs in a transaction on the root of the key. So it can also write to your own SQL tables, for example when the result
+     * has many rows, or is larger than one value can be. An error undoes all its writes, and the delta tries again later. Read
+     * the tables with your own RPC method: `group.roots.one(key, (root) => root.yourMethod())`.
+     */
+    apply: (state: State | undefined, delta: Delta, key: string) => State | undefined;
 }
 
 export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta> {
@@ -241,8 +247,12 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         const { kv } = this.#ctx.storage;
         const value = takeEach((key, delta) => {
-            const state = kv.get<Box<State>>(this.#stateKey(key))?.v;
-            kv.put<Box<State>>(this.#stateKey(key), { v: this.#operators.apply(state, delta, key) });
+            this.#ctx.storage.transactionSync(() => {
+                const state = this.#operators.apply(kv.get<Box<State>>(this.#stateKey(key))?.v, delta, key);
+                if (state !== undefined) {
+                    kv.put<Box<State>>(this.#stateKey(key), { v: state });
+                }
+            });
         });
         return { ok: true, value, cost: 1 };
     }

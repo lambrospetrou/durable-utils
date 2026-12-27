@@ -192,6 +192,40 @@ export class ApiUsageReducerDO extends ReducerDO<RequestLog, UsageDelta, UsageSu
     );
 }
 
+/** The set of all the cities. Each write is a batch of names, and the root has one row for each city. */
+export class CitiesReducerDO extends ReducerDO<string[], Set<string>, never> {
+    protected peer = new ShardedReducerDOPeer<string[], Set<string>, never>(this.ctx, this.env.CitiesReducerDO, {
+        reducer: {
+            ingest: (delta, cities) => new Set([...(delta ?? []), ...cities]),
+            combine: (a, b) => new Set([...a, ...b]),
+            apply: (_state: undefined, delta: Set<string>) => {
+                const sql = this.#sql();
+                for (const city of delta) {
+                    sql.exec("INSERT OR IGNORE INTO cities VALUES (?)", city);
+                }
+                return undefined;
+            },
+        },
+        maxUnitsPerSecond: 1_000,
+        rateLimit: this.rateLimit,
+    });
+
+    /** Only a root needs the table, and the ingest shards have the same class. */
+    #sql() {
+        const { sql } = this.ctx.storage;
+        sql.exec("CREATE TABLE IF NOT EXISTS cities (name TEXT PRIMARY KEY) WITHOUT ROWID");
+        return sql;
+    }
+
+    /** The next cities in alphabetical order. */
+    page(after: string, limit: number): string[] {
+        return this.#sql()
+            .exec<{ name: string }>("SELECT name FROM cities WHERE name > ? ORDER BY name LIMIT ?", after, limit)
+            .toArray()
+            .map(({ name }) => name);
+    }
+}
+
 export class ElasticDO extends DurableObject<Env> {
     #busy = false;
     #handled = 0;
