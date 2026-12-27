@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ElasticPlatform, ElasticShardedDO, ElasticShardedDOOptions } from "../src/elastic-sharded-do";
 import { WorkBudget, type WorkResult } from "../src/work-budget";
+import { waitForRateLimitWindow } from "./rate-limit-window";
 import type { ElasticDO } from "./workers-test";
 
 const T0 = 1_750_000_000_000;
@@ -190,6 +191,7 @@ describe("ElasticShardedDO", () => {
     });
 
     it("should limit one Durable Object by the cost of its requests, with maxShards 1", async () => {
+        await waitForRateLimitWindow();
         const group = makeGroup({
             maxUnitsPerSecondPerShard: 50,
             maxShards: 1,
@@ -207,6 +209,7 @@ describe("ElasticShardedDO", () => {
     });
 
     it("should grow with the real binding, and give each shard its rate at most", async () => {
+        await waitForRateLimitWindow();
         const group = makeGroup({
             maxUnitsPerSecondPerShard: 5,
             platform: makePlatform(),
