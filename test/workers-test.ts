@@ -251,6 +251,16 @@ export class OrdersReducerDO extends ReducerDO<OrderPart, Order, Record<string, 
         return Object.keys(orders).length > 0 ? orders : undefined;
     }
 
+    /** Reads the rows with two loops at the same time, and with other work between two rows. */
+    async pairs(shop: string): Promise<string[]> {
+        const pairs = [];
+        for (const [a] of this.peer.rows(shop).list()) {
+            await scheduler.wait(1);
+            for (const [b] of this.peer.rows(shop).list()) pairs.push(`${a}+${b}`);
+        }
+        return pairs;
+    }
+
     order(shop: string, orderId: string) {
         return this.peer.rows(shop).get(orderId);
     }
@@ -265,7 +275,7 @@ export const PACK_SIZE = 100;
  * many rows into full rows. Each function also writes to a table of its own, and can fail after that.
  */
 export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | number[], never> {
-    #failure?: "throw" | "async";
+    #failure?: "throw" | "async" | "lazy";
     protected peer = new ShardedReducerDOPeer<FilePart | number[], Uint8Array | number[], never>(
         this.ctx,
         this.env.RowsReducerDO,
@@ -322,10 +332,12 @@ export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | n
     #log(name: string): any {
         this.#sql().exec("INSERT INTO log VALUES (?)", name);
         if (this.#failure === "throw") throw new Error("simulated reducer error");
+        // A query that only runs when the code waits for it.
+        if (this.#failure === "lazy") return { then: () => {} };
         if (this.#failure === "async") return Promise.reject(new Error("too late for the transaction"));
     }
 
-    fail(failure?: "throw" | "async") {
+    fail(failure?: "throw" | "async" | "lazy") {
         this.#failure = failure;
     }
 

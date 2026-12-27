@@ -4,7 +4,7 @@ import { describe, it, vi } from "vitest";
 import { RowBuffer, RowsView, type RefusedKey, type ReducerRow } from "../src/row-buffer";
 import type { WorkResult } from "../src/work-budget";
 
-type Call = { target: string; keys: [key: string, rows: ReducerRow<number>[]][] };
+type Call = { target: string; keys: [key: string, rows: ReducerRow<any>[]][] };
 type Reply = WorkResult<RefusedKey[]>;
 const TAKEN: Reply = { ok: true, value: [], cost: 1 };
 
@@ -13,21 +13,25 @@ function withBuffer(
     test: (context: {
         storage: DurableObjectStorage;
         calls: Call[];
-        put: (key: string, id: string, row: number) => void;
-        open: (durable?: boolean) => RowBuffer<number>;
+        put: (key: string, id: string, row: unknown) => void;
+        open: (durable?: boolean, storage?: DurableObjectStorage) => RowBuffer<any>;
         stored: () => unknown[];
+        /** The number of times that a flush looked at a key. */
+        looks: () => number;
     }) => Promise<void>,
     reply: (call: Call, numCalls: number) => Reply | Promise<Reply> = () => TAKEN,
+    { flushIntervalMs = 10, maxRowsPerBatch = 4 } = {},
 ) {
+    let looks = 0;
     return runInDurableObject(env.ElasticDO.getByName(crypto.randomUUID()), async (_, { storage }) => {
         const calls: Call[] = [];
-        const open = (durable = true) =>
-            new RowBuffer<number>(storage, {
+        const open = (durable = true, bufferStorage: DurableObjectStorage = storage) =>
+            new RowBuffer<any>(bufferStorage, {
                 prefix: "p:",
                 durable,
-                maxRowsPerBatch: 4,
-                flushIntervalMs: () => 10,
-                targetOf: (key) => key[0]!,
+                maxRowsPerBatch,
+                flushIntervalMs: () => flushIntervalMs,
+                targetOf: (key) => (looks++, key[0]!),
                 send: async (target, keys) => {
                     const call = { target, keys: structuredClone(keys) };
                     calls.push(call);
@@ -41,6 +45,7 @@ function withBuffer(
             put: (key, id, row) => buffer.change([{ key }], (rows) => rows.put(id, row)),
             open,
             stored: () => Array.from(storage.kv.list({ prefix: "p:" }), ([, row]) => row),
+            looks: () => looks,
         });
         await storage.deleteAlarm();
     });
@@ -165,6 +170,162 @@ describe("RowBuffer", () => {
                 expect([buffer.numRows, stored()]).toEqual([2, durable ? [1, 1] : []]);
                 await until(() => expect([buffer.numRows, calls.length]).toEqual([0, 2]));
             }
+        });
+    });
+
+    it("should not wait for a slow target before it sends to the others", async ({ expect }) => {
+        const slow = Promise.withResolvers<void>();
+        await withBuffer(
+            async ({ calls, put, stored }) => {
+                put("a1", "x", 1);
+                await until(() => expect(calls.length).toBe(1));
+                put("b", "x", 2);
+                put("a1", "x", 3);
+                put("a2", "x", 4);
+                await until(() => expect(stored()).toEqual([1, 3, 4]));
+                await scheduler.wait(50);
+                // The slow target gets no other call at the same time.
+                expect(calls.map(({ target }) => target)).toEqual(["a", "b"]);
+                slow.resolve();
+                await until(() => expect(stored()).toEqual([]));
+                expect(calls.slice(2).flatMap(({ keys }) => keys)).toEqual([
+                    ["a2", [["x", 4]]],
+                    ["a1", [["x", 3]]],
+                ]);
+            },
+            async ({ target }) => {
+                if (target === "a") await slow.promise;
+                return TAKEN;
+            },
+        );
+    });
+
+    it("should limit the bytes of all the running calls", async ({ expect }) => {
+        const bytesOf = ({ keys }: Call) => keys.flatMap(([, rows]) => rows).reduce((n, [, row]) => n + row.length, 0);
+        let [bytes, maxBytes, sent] = [0, 0, 0];
+        await withBuffer(
+            async ({ put, stored }) => {
+                for (const target of "abcdefghijkl") {
+                    for (const id of "123") put(target, id, new Uint8Array(3_000_000));
+                }
+                await until(() => expect(sent).toBe(36 * 3_000_000));
+                await until(() => expect(stored()).toEqual([]));
+                expect(maxBytes).toBeGreaterThan(12_000_000);
+                expect(maxBytes).toBeLessThan(32_000_000);
+            },
+            async (call) => {
+                bytes += bytesOf(call);
+                maxBytes = Math.max(maxBytes, bytes);
+                await scheduler.wait(10);
+                bytes -= bytesOf(call);
+                sent += bytesOf(call);
+                return TAKEN;
+            },
+        );
+    });
+
+    it("should count the full buffer of a small view", async ({ expect }) => {
+        await withBuffer(async ({ calls, put, stored }) => {
+            const chunk = new Uint8Array(5_000_000);
+            for (let i = 0; i < 4; i++) put("a", `${i}`, chunk.subarray(i, i + 1));
+            await until(() => expect(stored()).toEqual([]));
+            expect(calls.map(({ keys }) => keys[0]![1].length)).toEqual([2, 2]);
+        });
+    });
+
+    it("should send the refused keys in one call", async ({ expect }) => {
+        let [running, maxRunning] = [0, 0];
+        await withBuffer(
+            async ({ calls, put }) => {
+                for (let i = 0; i < 12; i++) put(`a${i}`, "x", i);
+                await until(() => expect(calls.length).toBeGreaterThan(8));
+                expect(maxRunning).toBeLessThanOrEqual(2);
+                expect(Math.max(...calls.slice(3).map(({ keys }) => keys.length))).toBeGreaterThan(1);
+            },
+            async ({ keys }) => {
+                maxRunning = Math.max(maxRunning, ++running);
+                await scheduler.wait(1);
+                running--;
+                return { ...TAKEN, value: keys.map(([key]) => [key, "no"]) };
+            },
+        );
+    });
+
+    it("should not send more often to the other targets while some are slow", async ({ expect }) => {
+        await withBuffer(
+            async ({ calls, put }) => {
+                const end = Date.now() + 1_000;
+                for (let i = 0; Date.now() < end; i++) {
+                    for (const target of "abcdefghi") put(`${target}${i}`, "x", i);
+                    await scheduler.wait(5);
+                }
+                // 20 flushes in this time.
+                expect(calls.filter(({ target }) => target === "a").length).toBeLessThan(35);
+            },
+            async ({ target }) => {
+                if (target !== "a") await scheduler.wait(60 + (target.charCodeAt(0) % 10) * 3);
+                return TAKEN;
+            },
+            { flushIntervalMs: 50, maxRowsPerBatch: 500 },
+        );
+    });
+
+    it("should let many refused keys share a flush", async ({ expect }) => {
+        await withBuffer(
+            async ({ put, looks }) => {
+                for (let i = 0; i < 1_000; i++) put(`a${i}`, "x", i);
+                await scheduler.wait(1_000);
+                expect(looks()).toBeGreaterThan(2_000);
+                expect(looks()).toBeLessThan(35_000);
+            },
+            ({ keys }) => ({ ...TAKEN, value: keys.map(([key]) => [key, "no"]) }),
+            { flushIntervalMs: 50, maxRowsPerBatch: 500 },
+        );
+    });
+
+    it("should wait longer after each rejection", async ({ expect }) => {
+        await withBuffer(
+            async ({ calls, put, stored }) => {
+                put("a", "x", 1);
+                await scheduler.wait(600);
+                expect(calls.length).toBeGreaterThan(2);
+                expect(calls.length).toBeLessThan(12);
+                expect(stored()).toEqual([1]);
+            },
+            () => ({ ok: false, rejectedBy: "budget", cost: 0 }),
+        );
+    });
+
+    it("should send the rows again when it cannot delete them", async ({ expect }) => {
+        await withBuffer(async ({ storage, calls, open, stored }) => {
+            let transactions = 0;
+            const failing = {
+                kv: storage.kv,
+                transactionSync: <T>(fn: () => T) => {
+                    if (++transactions === 2) throw new Error("simulated storage error");
+                    return storage.transactionSync(fn);
+                },
+            } as DurableObjectStorage;
+            const buffer = open(true, failing);
+            buffer.change([{ key: "a" }], (rows) => rows.put("x", 1));
+            await until(() => expect(calls.length).toBe(1));
+            await until(() => expect(buffer.numRows).toBe(0));
+            expect(calls.length).toBe(2);
+            expect(stored()).toEqual([]);
+        });
+    });
+
+    it("should refuse a name that the storage changes", async ({ expect }) => {
+        await withBuffer(async ({ put, stored }) => {
+            for (const [key, id] of [
+                ["a", "order 😀".slice(0, 7)],
+                ["a\uDE00", "x"],
+            ] as const) {
+                expect(() => put(key, id, 1)).toThrowError("not valid Unicode");
+            }
+            put("a😀", "😀", 1);
+            expect(stored()).toEqual([1]);
+            await until(() => expect(stored()).toEqual([]));
         });
     });
 

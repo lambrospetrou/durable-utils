@@ -127,6 +127,9 @@ describe("ShardedReducerDO with parts of rows", { timeout: 30_000 }, () => {
         );
         await until(async () => expect(await group.get("s2")).toEqual({ other: { total: 1 } }));
 
+        const pairs = await group.roots.one("s", async (root) => await root.pairs("s"));
+        expect(pairs).toEqual(ids.flatMap((a) => ids.map((b) => `${a}+${b}`)));
+
         await group.roots.one("s", (root) => root.reduceDelete("s"));
         expect(await group.get("s")).toBeUndefined();
         expect(await group.get("s2")).toEqual({ other: { total: 1 } });
@@ -240,7 +243,7 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
         expect(new Uint8Array((await root.chunk("k", ""))!.bytes)).toEqual(Uint8Array.of(5));
     });
 
-    it.for(["throw", "async"] as const)(
+    it.for(["throw", "async", "lazy"] as const)(
         "should undo the writes of a function that fails (%s)",
         async (failure, { expect }) => {
             const { stub, root, send, route } = rowGroup();

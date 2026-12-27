@@ -1,7 +1,13 @@
-import { runDurableObjectAlarm } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
-import { ShardedReducerDO, type ShardedReducerDOOptions } from "../src/do-reducer";
+import {
+    type Reducer,
+    ShardedReducerDO,
+    type ShardedReducerDOOptions,
+    ShardedReducerDOPeer,
+    type ShardedReducerDOPeerOptions,
+} from "../src/do-reducer";
 import { shardForKey } from "../src/shard-routing";
 import { reduceLogsLocally, type RequestLog } from "./reducer-api-usage";
 
@@ -315,6 +321,53 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
 
         await group.roots.one(broken, (root) => root.configure({ failMerges: false }));
         await until(async () => expect(await group.get(broken)).toBe(3));
+    });
+
+    it("should not delay a root when another root is slow", async ({ expect }) => {
+        const [slow, healthy] = keysForRoots(2);
+        const group = counter({ numRootShards: 2 });
+        await group.roots.one(slow, (root) => root.configure({ holdMerges: true }));
+        await group.send([{ key: slow, value: 1 }]);
+        await until(async () => expect((await group.roots.one(slow, (root) => root.calls())).merge).toBe(1));
+        await group.send([
+            { key: healthy, value: 5 },
+            { key: slow, value: 2 },
+        ]);
+        await until(async () => expect(await group.get(healthy)).toBe(5));
+        expect(await group.get(slow)).toBeUndefined();
+        await group.roots.one(slow, (root) => root.configure({}));
+        await until(async () => expect(await group.get(slow)).toBe(3));
+    });
+
+    it("should send the writes one time after an overload, also with an undefined option", async ({ expect }) => {
+        const group = counter({ ingest: { idempotent: undefined } });
+        let sends = 0;
+        const send = group.ingest.call(async () => {
+            sends++;
+            throw Object.assign(new Error("overloaded"), { overloaded: true });
+        });
+        await expect(send).rejects.toThrowError("overloaded");
+        expect(sends).toBe(1);
+    });
+
+    it("should check the options of the peer", async ({ expect }) => {
+        const reducer = { ingest: () => {}, merge: () => {} };
+        const peer = (options: Partial<ShardedReducerDOPeerOptions<number>>) => () =>
+            runInDurableObject(env.CounterReducerDO.getByName(crypto.randomUUID()), (_, ctx) => {
+                const rateLimit = { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 };
+                new ShardedReducerDOPeer(ctx, env.CounterReducerDO, {
+                    reducer,
+                    maxUnitsPerSecond: 400,
+                    rateLimit,
+                    ...options,
+                });
+            });
+        await peer({})();
+        await expect(peer({ rateLimit: undefined })()).rejects.toThrowError("Invalid rateLimit.binding");
+        await expect(peer({ maxPendingRows: 0 })()).rejects.toThrowError("Invalid maxPendingRows");
+        await expect(peer({ maxRowsPerBatch: 0 })()).rejects.toThrowError("Invalid maxRowsPerBatch");
+        // @ts-expect-error The rows in the root have another type, so `applyToRoot` must exist.
+        reducer satisfies Reducer<number, number, string>;
     });
 
     it("should reject writes when too many rows wait", async ({ expect }) => {

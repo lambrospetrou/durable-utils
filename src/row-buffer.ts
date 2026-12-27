@@ -8,6 +8,8 @@ const MAX_BACKOFF_MS = 10_000;
 const FALLBACK_ALARM_MS = 5_000;
 /** A batch gets no more rows after this size. One RPC call can have 32 MiB, and one row 8 MB. */
 const MAX_BATCH_BYTES = 8_000_000;
+/** No other call starts while the running ones have this size, because the rows are in memory, and an isolate has 128 MB. */
+const MAX_BYTES_IN_CALLS = 24_000_000;
 
 export type ReducerRow<Row> = [id: string, row: Row];
 
@@ -15,8 +17,10 @@ export type ReducerRow<Row> = [id: string, row: Row];
 export type RefusedKey = [key: string, error: string];
 
 /**
- * The rows of one key in this Durable Object. A row can be anything that `ctx.storage.kv` can store, but not `undefined`.
- * Do not change a row that you get: put a new one.
+ * The rows of one key in this Durable Object. A row is plain data, such as an object, an array, a `Map`, or a typed array. It
+ * cannot be `undefined`. Do not change a row that you get: put a new one.
+ *
+ * A typed array keeps the full buffer behind it, also in the storage. So put `bytes.slice()`, and not `bytes.subarray()`.
  *
  * In an ingest shard and in a merge shard, these are the rows that wait for the next send. The rows that the Durable Object
  * sends at this moment are not here. A `put` with the ID of such a row makes a new row, which the next send has.
@@ -27,7 +31,7 @@ export interface ReducerRows<Row> {
     /** Puts a row with a new unique ID, and returns the ID. */
     add(row: Row): string;
     delete(id: string): void;
-    /** Reads one row at a time from the storage. The loop can change the rows, and it does not get the rows that it adds. */
+    /** Reads some rows at a time from the storage. The loop can change the rows, and it does not get the rows that it adds. */
     list(): Iterable<ReducerRow<Row>>;
 }
 
@@ -77,10 +81,15 @@ export class RowsView<Row> implements ReducerRows<Row> {
 
     save(storage: Pick<SyncKvStorage, "put" | "delete">, storageKey: (id: string) => string): void {
         for (const [id, row] of this.changes) {
+            const name = storageKey(id);
+            // For example, one half of an emoji. The storage changes such a string, so nothing finds the row again.
+            if (!name.isWellFormed()) {
+                throw new Error("A key or the ID of a row is not valid Unicode");
+            }
             if (row === undefined) {
-                storage.delete(storageKey(id));
+                storage.delete(name);
             } else {
-                storage.put(storageKey(id), row);
+                storage.put(name, row);
             }
         }
     }
@@ -90,12 +99,31 @@ interface RowSet {
     /** It is in the storage key, so that the same row can be in two sets. */
     id: number;
     rows: Set<string>;
+    /** A call that did not return yet has some of these rows. */
+    isInCall?: boolean;
 }
 
 /** The waiting rows of a key. A change goes to the open set. The sent set stays the same until the target has it. */
 interface RowSets {
     sent?: RowSet;
     open?: RowSet;
+}
+
+/** The rows in one call. */
+interface Batch<Row> {
+    target: string;
+    keys: Map<string, ReducerRow<Row>[]>;
+    numRows: number;
+    size: number;
+    /** More rows of the same lane wait for the end of the call. */
+    isMoreWaiting: boolean;
+}
+
+/** It is there until the next success. */
+interface Failure {
+    failures: number;
+    retryAt: number;
+    maxRows?: number;
 }
 
 /** An estimate of the bytes of a row in an RPC message. A value can have a reference to itself, so `seen` stops the recursion. */
@@ -106,10 +134,14 @@ function sizeOf(value: unknown, seen = new Set<unknown>()): number {
     if (typeof value !== "object" || value === null || seen.has(value)) {
         return 8;
     }
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-        return value.byteLength;
+    if (ArrayBuffer.isView(value)) {
+        // The message has the full buffer, also when the view is a small part of it.
+        return sizeOf(value.buffer, seen);
     }
     seen.add(value);
+    if (value instanceof ArrayBuffer) {
+        return value.byteLength;
+    }
     const isList = value instanceof Map || value instanceof Set || Array.isArray(value);
     let size = 8;
     for (const item of isList ? value : Object.entries(value)) {
@@ -139,7 +171,7 @@ export interface RowBufferOptions<Row> {
     flushIntervalMs: () => number;
     /** The rows of the keys with the same target go in one call, and try again together. */
     targetOf: (key: string) => string;
-    /** Returns the keys that the target refused. Each of them tries again alone. */
+    /** Returns the keys that the target refused. They try again in a call without the other keys. */
     send: (target: string, keys: [key: string, rows: ReducerRow<Row>[]][]) => Promise<WorkResult<RefusedKey[]>>;
 }
 
@@ -149,8 +181,8 @@ export interface RowBufferOptions<Row> {
  * - A timer in memory starts each flush, because an alarm costs a request and a row. The alarm is only for the rows in storage
  *   of a Durable Object that stopped before its timer.
  * - A target can get a row two times, when a call fails after the target took it.
- * - A target that fails does not delay the other targets, and a key that its target refuses does not delay the other keys.
- *   They wait, and try again until the target takes them.
+ * - A target that is slow or fails does not delay the other targets, and a key that its target refuses does not delay the other keys.
+ *   They wait, and try again until the target takes them. Only slow calls with a total of 24 MB delay all the targets.
  */
 export class RowBuffer<Row> {
     #storage: DurableObjectStorage;
@@ -160,16 +192,22 @@ export class RowBuffer<Row> {
     #hasAlarm = false;
     #timer?: ReturnType<typeof setTimeout>;
     #timerAt = Infinity;
-    /** The last flush. The next one waits for it. */
-    #flushing: Promise<void> = Promise.resolve();
+    /**
+     * The running calls, at most one for each lane. So a slow target does not delay the others. A lane is a target, or
+     * `<target>/refused` for the keys that it refused.
+     */
+    #calls = new Map<string, Batch<Row>>();
+    #bytesInCalls = 0;
     /** The IDs of the waiting rows of each key. The rows are in `#rows`. */
     #keys = new Map<string, RowSets>();
     #numRows = 0;
     #nextSetId = 0;
     /** Where the rows wait: in storage, or in memory. */
     #rows: Pick<SyncKvStorage, "get" | "put" | "delete">;
-    /** The targets that failed or rejected the last call, and `<target>/<key>` for each key that its target refused. */
-    #failing = new Map<string, { failures: number; retryAt: number; maxRows?: number }>();
+    /** The lanes that failed or rejected the last call. */
+    #failing = new Map<string, Failure>();
+    /** The keys that their target refused. */
+    #refused = new Map<string, Failure>();
 
     constructor(storage: DurableObjectStorage, options: RowBufferOptions<Row>) {
         this.#storage = storage;
@@ -241,129 +279,117 @@ export class RowBuffer<Row> {
         }
     }
 
-    #flush(): Promise<void> {
-        const send = () => this.#sendPending();
-        this.#flushing = this.#flushing.then(send, send);
-        return this.#flushing;
-    }
-
-    /** Sends one batch to each target. */
-    async #sendPending(): Promise<void> {
-        // A change that arrives during the flush changes the open rows, and never the sent ones.
+    /** Starts one call for each lane that has no call. */
+    async #flush(): Promise<void> {
         const now = Date.now();
-        const batches = new Map<
-            string,
-            { target: string; size: number; numRows: number; keys: Map<string, ReducerRow<Row>[]> }
-        >();
-        let isBatchFull = false;
+        const batches = new Map<string, Batch<Row>>();
         for (const [key, sets] of this.#keys) {
+            if (sets.sent?.isInCall) {
+                continue;
+            }
             const target = this.#options.targetOf(key);
-            // A key that its target refused goes alone, so that it cannot delay the other keys.
-            const keyLane = `${target}/${key}`;
-            const lane = this.#failing.has(keyLane) ? keyLane : target;
-            const { maxRows = this.#options.maxRowsPerBatch, retryAt = 0 } = this.#failing.get(lane) ?? {};
+            // The keys that the target refused have a lane of their own, so that they cannot delay the other keys.
+            const refused = this.#refused.get(key);
+            const lane = refused ? `${target}/refused` : target;
+            if (this.#calls.has(lane) || this.#bytesInCalls >= MAX_BYTES_IN_CALLS) {
+                // Not at the end of the call, because a flush also sends the new rows of all the other targets.
+                this.#setTimer(now + this.#stepMs());
+                continue;
+            }
+            const failing = this.#failing.get(lane);
+            const retryAt = Math.max(failing?.retryAt ?? 0, refused?.retryAt ?? 0);
             if (retryAt > now) {
+                this.#setTimer(retryAt);
                 continue;
             }
-            const batch = batches.get(lane) ?? {
-                target,
-                size: 0,
-                numRows: 0,
-                keys: new Map<string, ReducerRow<Row>[]>(),
-            };
+            const batch = batches.get(lane) ?? { target, keys: new Map(), numRows: 0, size: 0, isMoreWaiting: false };
             batches.set(lane, batch);
-            if (batch.numRows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
-                isBatchFull = true;
+            const maxRows = failing?.maxRows ?? this.#options.maxRowsPerBatch;
+            const isFull = () =>
+                batch.numRows >= maxRows || batch.size >= MAX_BATCH_BYTES || this.#bytesInCalls >= MAX_BYTES_IN_CALLS;
+            if (isFull()) {
+                batch.isMoreWaiting = true;
                 continue;
             }
+            // A change that arrives during the call changes the open rows, and never the sent ones.
             if (!sets.sent) {
                 sets.sent = sets.open;
                 sets.open = undefined;
             }
+            const sent = sets.sent!;
             const rows: ReducerRow<Row>[] = [];
-            for (const id of sets.sent!.rows) {
-                if (batch.numRows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
-                    isBatchFull = true;
+            for (const id of sent.rows) {
+                if (isFull() || rows.length === refused?.maxRows) {
+                    batch.isMoreWaiting = true;
                     break;
                 }
-                const row = this.#rows.get<Row>(this.#rowKey(key, sets.sent!, id))!;
+                const row = this.#rows.get<Row>(this.#rowKey(key, sent, id))!;
+                const size = sizeOf(row);
                 rows.push([id, row]);
                 batch.numRows++;
-                batch.size += sizeOf(row);
+                batch.size += size;
+                this.#bytesInCalls += size;
             }
+            sent.isInCall = true;
             batch.keys.set(key, rows);
         }
-        // No row goes there now, for example because the targets of the keys changed. Its time in the past must not start a flush.
-        for (const [lane, { retryAt }] of this.#failing) {
-            if (retryAt <= now && !batches.has(lane)) {
-                this.#failing.delete(lane);
-            }
-        }
-
-        await Promise.all(Array.from(batches, ([lane, { target, keys }]) => this.#send(lane, target, keys)));
-
-        // The changes that arrived during the flush have set a timer. The rest of the rows need one here.
-        const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
-        const nextAt = isBatchFull ? Date.now() : retryAt;
-        if (nextAt < Infinity) {
-            this.#setTimer(nextAt);
-        }
+        await Promise.all(
+            Array.from(batches, async ([lane, batch]) => {
+                this.#calls.set(lane, batch);
+                await this.#send(lane, batch);
+                this.#calls.delete(lane);
+                this.#bytesInCalls -= batch.size;
+                if (batch.isMoreWaiting) {
+                    this.#setTimer(Date.now());
+                }
+            }),
+        );
     }
 
     /** Sends one batch. The rows that the target does not take stay in the sent set of their key. */
-    async #send(lane: string, target: string, batch: Map<string, ReducerRow<Row>[]>): Promise<void> {
-        const flushIntervalMs = this.#options.flushIntervalMs();
-        const failed = (failedLane: string, error: unknown) => {
-            const failures = (this.#failing.get(failedLane)?.failures ?? 0) + 1;
-            const backoffMs = Math.min(flushIntervalMs * 2 ** failures, MAX_BACKOFF_MS);
-            this.#failing.set(failedLane, {
-                failures,
-                retryAt: Date.now() + backoffMs * (0.5 + Math.random() / 2),
-                // Fewer rows in the next call, because all of them can be too large for one call.
-                maxRows: Math.max(1, Math.floor([...batch.values()].reduce((n, rows) => n + rows.length, 0) / 2)),
-            });
+    async #send(lane: string, { target, keys, numRows }: Batch<Row>): Promise<void> {
+        let delivered: string[] = [];
+        const logError = (error: unknown, numRefusedKeys?: number) =>
             console.error({
                 message: "ShardedReducerDO: a flush failed",
-                target: failedLane,
-                failures,
+                target: lane,
+                numRefusedKeys,
                 error: String(error),
             });
-        };
-        let delivered: string[] = [];
         try {
-            const result = await this.#options.send(target, [...batch]);
+            const result = await this.#options.send(target, [...keys]);
             if (result.ok) {
                 const refused = new Map(result.value);
-                delivered = [...batch.keys()].filter((key) => !refused.has(key));
-                if (lane === target || refused.size === 0) {
-                    this.#failing.delete(lane);
+                delivered = [...keys.keys()].filter((key) => !refused.has(key));
+                this.#storage.transactionSync(() => {
+                    for (const key of delivered) {
+                        const { sent } = this.#keys.get(key)!;
+                        keys.get(key)!.forEach(([id]) => this.#rows.delete(this.#rowKey(key, sent!, id)));
+                    }
+                });
+                this.#failing.delete(lane);
+                refused.forEach((_, key) => this.#waitAfterFailure(this.#refused, key, keys.get(key)!.length / 2));
+                if (refused.size > 0) {
+                    logError(result.value[0]![1], refused.size);
                 }
-                refused.forEach((error, key) => failed(`${target}/${key}`, error));
             } else {
-                const maxRows = this.#failing.get(lane)?.maxRows;
-                this.#failing.set(lane, { failures: 0, retryAt: Date.now() + flushIntervalMs, maxRows });
+                this.#waitAfterFailure(this.#failing, lane, this.#failing.get(lane)?.maxRows);
             }
         } catch (error) {
-            failed(lane, error);
+            // After an error of the storage, the rows are still there. So send them again.
+            delivered = [];
+            // Fewer rows in the next call, because all of them can be too large for one call.
+            this.#waitAfterFailure(this.#failing, lane, numRows / 2);
+            logError(error);
         }
         const isDelivered = new Set(delivered);
-        try {
-            this.#storage.transactionSync(() => {
-                for (const key of delivered) {
-                    for (const [id] of batch.get(key)!) {
-                        this.#rows.delete(this.#rowKey(key, this.#keys.get(key)!.sent!, id));
-                    }
-                }
-            });
-        } catch (error) {
-            // The rows stay in storage, so the next instance sends them again.
-            console.error({ message: "ShardedReducerDO: a cleanup failed", target, error: String(error) });
-        }
-        for (const [key, rows] of batch) {
+        for (const [key, rows] of keys) {
             const sets = this.#keys.get(key)!;
+            sets.sent!.isInCall = false;
             // To the end, so that the other keys are first in the next flush.
             this.#keys.delete(key);
             if (isDelivered.has(key)) {
+                this.#refused.delete(key);
                 rows.forEach(([id]) => sets.sent!.rows.delete(id));
                 this.#numRows -= rows.length;
                 if (sets.sent!.rows.size === 0) {
@@ -375,9 +401,24 @@ export class RowBuffer<Row> {
             }
             // The timer of these rows can be over, because they waited behind the sent ones.
             if (sets.open && !sets.sent) {
-                this.#setTimer(Date.now() + flushIntervalMs);
+                this.#setTimer(Date.now() + this.#options.flushIntervalMs());
             }
         }
+    }
+
+    #waitAfterFailure(waits: Map<string, Failure>, name: string, maxRows?: number): void {
+        const failures = (waits.get(name)?.failures ?? 0) + 1;
+        const backoffMs = Math.min(this.#options.flushIntervalMs() * 2 ** failures, MAX_BACKOFF_MS);
+        // The same time for many keys, so that they share a flush.
+        const stepMs = this.#stepMs();
+        const retryAt = Math.ceil((Date.now() + backoffMs * (0.5 + Math.random() / 2)) / stepMs) * stepMs;
+        waits.set(name, { failures, retryAt, maxRows: maxRows && Math.max(1, Math.floor(maxRows)) });
+        this.#setTimer(retryAt);
+    }
+
+    /** The time between two flushes for rows that could not go. Each flush looks at all the keys, so it cannot run too often. */
+    #stepMs(): number {
+        return Math.min(this.#options.flushIntervalMs(), 100);
     }
 
     #load(): void {

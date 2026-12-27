@@ -3,7 +3,8 @@ import { StaticShardedDO, type TryOneOptions } from "./do-sharding.js";
 import { stubByName } from "./do-utils";
 import { RowBuffer, RowsView, type ReducerRow, type ReducerRows, type RefusedKey } from "./row-buffer.js";
 import { shardForKey } from "./shard-routing.js";
-import { assertPositiveInteger } from "./unit-counter.js";
+import { defaultPlatform } from "./platform.js";
+import { assertPositiveInteger, UnitCounter } from "./unit-counter.js";
 import { WorkBudget, type WorkResult, type WorkContext } from "./work-budget.js";
 
 export type { ReducerRow, ReducerRows, RefusedKey };
@@ -29,7 +30,7 @@ export type { ReducerRow, ReducerRows, RefusedKey };
  * - A root can get a row two times, when a call fails after the root took it. Use an idempotent reducer, such as max or set
  *   union, when this is not acceptable.
  * - A key that its root cannot take, for example because a row is more than the 8 MB limit of the storage, waits and tries
- *   again until the root takes it. It does not delay the other keys.
+ *   again until the root takes it. It does not delay the other keys, until `maxPendingRows` rows wait.
  * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop up to 16 ingest shards, and 2 above.
  */
 
@@ -38,6 +39,8 @@ const DIRECT_SHARDS = 16;
 /** Each ingest shard makes few calls, so it is slow to find out how wide the merge group must be. Thus the group starts with some shards. */
 const MIN_MERGE_SHARDS = 16;
 const MAX_MERGE_SHARDS = 256;
+/** The rows that `rows().list()` has in memory. Each one can have 8 MB. */
+const ROWS_PER_READ = 4;
 /** The ID of the row of a reducer from `oneValue()`. */
 const ONE_VALUE_ID = "";
 
@@ -88,18 +91,21 @@ export interface ShardedReducerDOTarget<Input, Row = Input, Result = Row> extend
  * - A row can arrive two times, with the same ID. This changes nothing when it replaces the row with this ID, but a row that
  *   you put under a new ID counts two times.
  */
-export interface Reducer<Input, Row = Input, RootRow = Row> {
+export type Reducer<Input, Row = Input, RootRow = Row> = {
     /** Puts one write into the waiting rows of an ingest shard. An error rejects the full `send()`, and undoes all its writes. */
     ingest: (rows: ReducerRows<Row>, input: Input, key: string) => void;
     /** Puts the rows of another Durable Object into the waiting rows of a merge shard. */
     merge: (rows: ReducerRows<Row>, incoming: ReducerRow<Row>[], key: string) => void;
+} & ([Row] extends [RootRow] ? Partial<RootReducer<Row, RootRow>> : RootReducer<Row, RootRow>);
+
+export interface RootReducer<Row, RootRow> {
     /**
      * Puts the rows of another Durable Object into the result of the key, in its root. Defaults to `merge`.
      *
      * The library stores `rows`. You can also write to your own tables, and leave `rows` empty. `RootRow` is then `never`.
      * When `RootRow` is not the same type as `Row`, you must give this function.
      */
-    applyToRoot?: (rows: ReducerRows<RootRow>, incoming: ReducerRow<Row>[], key: string) => void;
+    applyToRoot: (rows: ReducerRows<RootRow>, incoming: ReducerRow<Row>[], key: string) => void;
 }
 
 /** The functions for a key with one row. They get and return the row, and they must not change their arguments. */
@@ -142,9 +148,12 @@ export function oneValue(functions: OneValueFunctions<any> | OneValueFunctions<a
 
 /** The functions run in a transaction, which ends before the first `await`. */
 function assertSync(result: unknown): void {
-    if (result instanceof Promise) {
-        // The error below is the only one that the caller must see.
-        result.catch(() => {});
+    // Also a query of a library that only runs when the code waits for it.
+    if (typeof (result as PromiseLike<unknown> | undefined)?.then === "function") {
+        if (result instanceof Promise) {
+            // The error below is the only one that the caller must see.
+            result.catch(() => {});
+        }
         throw new Error("The functions of a reducer must be synchronous");
     }
 }
@@ -172,7 +181,7 @@ export interface ShardedReducerDOPeerOptions<Input, Row = Input, RootRow = Row> 
 
     /**
      * A shard rejects writes, and the rows of other shards, while this number of rows wait. So an outage of a root reaches
-     * the callers, and does not use all the memory. A key of `oneValue()` has 1 or 2 rows. Defaults to 10,000.
+     * the callers. It counts rows and not bytes, so use a lower number for large rows with the `memory` durability. A key of `oneValue()` has 1 or 2 rows. Defaults to 10,000.
      */
     maxPendingRows?: number;
 
@@ -215,6 +224,8 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
         const { maxUnitsPerSecond, maxPendingRows = 10_000, maxRowsPerBatch = 500 } = options;
         assertPositiveInteger("maxPendingRows", maxPendingRows);
         assertPositiveInteger("maxRowsPerBatch", maxRowsPerBatch);
+        // Checks the options, which the first call to a merge shard needs. A small group makes no such call.
+        new UnitCounter(options.rateLimit, maxUnitsPerSecond, "maxUnitsPerSecond", defaultPlatform);
         this.#storage = ctx.storage;
         // The other Durable Objects of the group are in the jurisdiction of this one.
         const jurisdiction = ctx.id.jurisdiction as DurableObjectJurisdiction | undefined;
@@ -278,15 +289,24 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
         return this.rows(key).get(ONE_VALUE_ID);
     }
 
-    /** Returns the rows of a key, on its root. `list()` reads one row at a time, in the order of the IDs. */
+    /** Returns the rows of a key, on its root. `list()` reads some rows at a time, in the order of the IDs. */
     rows(key: string): Pick<ReducerRows<RootRow>, "get" | "list"> {
         const { kv } = this.#storage;
         const prefix = this.#rootKey(key);
         return {
             get: (id) => kv.get<RootRow>(prefix + id),
             *list() {
-                for (const [storageKey, row] of kv.list<RootRow>({ prefix })) {
-                    yield [storageKey.slice(prefix.length), row];
+                // The storage has only one `kv.list()` at a time, and the caller can start another one in its loop.
+                let startAfter: string | undefined;
+                while (true) {
+                    const page = [...kv.list<RootRow>({ prefix, startAfter, limit: ROWS_PER_READ })];
+                    for (const [storageKey, row] of page) {
+                        yield [storageKey.slice(prefix.length), row];
+                    }
+                    if (page.length < ROWS_PER_READ) {
+                        return;
+                    }
+                    startAfter = page.at(-1)![0];
                 }
             },
         };
@@ -420,9 +440,9 @@ export class ShardedReducerDO<
         }
         this.#route = { group, numRootShards, flushIntervalMs, locationHint };
         this.ingest = new ElasticShardedDO(namespace, {
-            idempotent: false,
-            shardGetOptionsFn: () => ({ locationHint }),
             ...ingest,
+            idempotent: ingest.idempotent ?? false,
+            shardGetOptionsFn: ingest.shardGetOptionsFn ?? (() => ({ locationHint })),
             shardGroupName: `${group}-ingest`,
         });
         this.roots = new StaticShardedDO(

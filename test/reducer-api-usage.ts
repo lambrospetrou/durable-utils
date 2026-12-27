@@ -1,4 +1,4 @@
-// A real world `ShardedReducerDO` scenario used by `do-reducer-api-usage.test.ts` and `ApiUsageReducerDO`:
+// A real world `ShardedReducerDO` scenario used by `do-reducer.test.ts` and `ApiUsageReducerDO`:
 // per-customer API usage metering.
 //
 // Every request that an API gateway Worker serves produces a `RequestLog`. The logs of a customer come from many
@@ -18,7 +18,7 @@
 //
 // All the accumulators are associative and commutative, as `ShardedReducerDOPeer` requires. The HyperLogLog
 // registers merge with `max`, which is also idempotent, so the unique client estimate is not affected by a delta that
-// is delivered twice. The counters are not idempotent (see "at-least-once" in `src/do-reducer.ts`).
+// is delivered twice. The counters are not idempotent, so such a delta counts two times.
 
 import { xxHash32 } from "js-xxhash";
 import { oneValue } from "../src/do-reducer";

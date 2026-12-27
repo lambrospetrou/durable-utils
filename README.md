@@ -347,7 +347,7 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 
 `ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by about 100 to 200 ms.
 
-Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. A root gets a few calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
+Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. So a root gets at most some hundred calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
 
 It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`. The Durable Object class must use the SQLite storage backend.
 
@@ -428,7 +428,7 @@ All the keys are in one root by default, so one call can also read many keys. Wi
 -   **The writes arrive in any order and grouping**, so the reducer must be pure, associative, and commutative. In the example, two writes of the same field can arrive in the wrong order. When this can occur, put the time of the write in the row, and keep the newer one.
 -   **A write can arrive two times** after a failed call or a crash. This changes nothing when a row replaces the row with the same ID, as in the example. A sum counts it two times.
 -   **Each function of the reducer runs in a transaction.** When it throws an error, everything that it wrote to the storage is undone, also in your own tables. An error in `ingest` undoes all the writes of the `send()`. The functions must be synchronous.
--   **One row can have at most 8 MB, and a key can have many rows.** Divide a large write into rows in `ingest`. The rows then arrive in more than one call, so when a reader must know that all of them are there, store their number.
+-   **One row can have at most 8 MB, and a key can have many rows.** Divide a large write into rows in `ingest`, with `bytes.slice()` and not `bytes.subarray()`, which keeps all the bytes. The rows then arrive in more than one call, so when a reader must know that all of them are there, store their number.
 
 ### One value for each key
 
