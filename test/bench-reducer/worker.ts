@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import {
+    oneValue,
     ShardedReducerDO,
     ShardedReducerDOPeer,
     type ReducerIngestMessage,
@@ -105,9 +106,9 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
     #state = this.#isDurable ? countedState(this.ctx, () => this.#stats.rowWrites++) : memoryState(this.ctx);
 
     #peer = new ShardedReducerDOPeer<Input, Delta, State>(this.#state, this.env.REDUCER, {
-        reducer: {
+        reducer: oneValue<Input, Delta, State>({
             ingest: (delta, at) => add(new Map(delta), at < 0 ? at : Math.floor(at / BUCKET_MS), 1),
-            combine: (a, b) => {
+            merge: (a, b) => {
                 const result = new Map(a);
                 b.forEach((count, bucket) => add(result, bucket, count));
                 return result;
@@ -127,7 +128,7 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
                 });
                 return state;
             },
-        },
+        }),
         maxUnitsPerSecond: MAX_UNITS_PER_SECOND,
         rateLimit: {
             binding: {

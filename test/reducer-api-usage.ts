@@ -7,9 +7,9 @@
 // quota checks, and dashboards then read the summary of a customer with a single call.
 //
 // The reducer shows the parts of a non-trivial aggregation:
-// - Filtering: health checks and internal monitoring traffic are not billable, and the `ingest` operator drops them
+// - Filtering: health checks and internal monitoring traffic are not billable, and `ingest` drops them
 //   by returning `undefined`.
-// - Validation: a log with a negative latency is a bug in the gateway, and the `ingest` operator throws, which
+// - Validation: a log with a negative latency is a bug in the gateway, and `ingest` throws, which
 //   rejects all the writes of the call.
 // - Several mergeable accumulators in one value: counters, a fixed-bucket latency histogram (for percentiles), a
 //   HyperLogLog sketch (for an approximate count of unique clients), and per-endpoint counts.
@@ -21,7 +21,7 @@
 // is delivered twice. The counters are not idempotent (see "at-least-once" in `src/do-reducer.ts`).
 
 import { xxHash32 } from "js-xxhash";
-import type { ReducerOperators } from "../src/do-reducer";
+import { oneValue } from "../src/do-reducer";
 
 export interface RequestLog {
     customerId: string;
@@ -62,7 +62,7 @@ const HLL_BITS = 8;
 const HLL_REGISTERS = 1 << HLL_BITS;
 const HLL_SEED = 0x5eed;
 
-/** Logs that are not billable usage, and that the `ingest` operator drops. */
+/** Logs that are not billable usage, and that `ingest` drops. */
 export function isBillable(log: RequestLog): boolean {
     return log.path !== "/health" && !log.userAgent.startsWith("internal-monitor/");
 }
@@ -125,7 +125,7 @@ function latencyPercentile(buckets: number[], q: number): number {
     return LATENCY_BUCKETS_MS[LATENCY_BUCKETS_MS.length - 1];
 }
 
-// Returns a new delta, the operators never change their inputs.
+// Returns a new delta, the functions never change their inputs.
 function addLog(current: UsageDelta, log: RequestLog): UsageDelta {
     const delta: UsageDelta = {
         ...current,
@@ -182,7 +182,7 @@ export function reduceLogsLocally(logs: RequestLog[]): UsageSummary {
     return summarizeUsage(logs.filter(isBillable).reduce(addLog, emptyUsage()));
 }
 
-export const apiUsageOperators: ReducerOperators<RequestLog, UsageDelta, UsageSummary> = {
+export const apiUsageReducer = oneValue<RequestLog, UsageDelta, UsageSummary>({
     ingest: (current, log) => {
         if (log.latencyMs < 0) {
             throw new Error(`Invalid request log of '${log.customerId}': negative latency`);
@@ -190,7 +190,7 @@ export const apiUsageOperators: ReducerOperators<RequestLog, UsageDelta, UsageSu
         // `undefined` drops the log, and leaves the pending delta as it is.
         return isBillable(log) ? addLog(current ?? emptyUsage(), log) : undefined;
     },
-    combine: combineUsage,
+    merge: combineUsage,
     // The stored state includes the derived fields, which are recomputed from the merged accumulators.
     applyToRoot: (state, delta) => summarizeUsage(state === undefined ? delta : combineUsage(state, delta)),
-};
+});

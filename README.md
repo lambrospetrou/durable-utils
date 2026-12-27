@@ -345,36 +345,59 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 
 ## ShardedReducerDO
 
-`ShardedReducerDO` reduces a very high rate of writes to one result for each key. Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the result to the root of the key. So a root gets a few calls each second, and not all the writes.
+`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by about 100 to 200 ms.
+
+Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. A root gets a few calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
 
 It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`. The Durable Object class must use the SQLite storage backend.
 
 ### Example
 
-One class has all the roles of the group, and `ShardedReducerDOPeer` does the work:
+Many services know a part of each order of a shop: one has the customer, and another one has the status. The root has the full orders. The key is the shop, and each order is a row:
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
 import { ShardedReducerDOPeer, type ReducerIngestMessage, type ReducerMergeMessage } from "durable-utils/do-reducer";
 
-export class CounterDO extends DurableObject<Env> {
-    #peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.COUNTER_DO, {
-        reducer: (a, b) => a + b,
+type Order = { customer?: string; status?: string; total?: number };
+type OrderPart = Order & { orderId: string };
+
+export class OrdersDO extends DurableObject<Env> {
+    // One class has all the roles of the group, and the peer does the work.
+    #peer = new ShardedReducerDOPeer<OrderPart, Order>(this.ctx, this.env.ORDERS_DO, {
+        reducer: {
+            // A write arrives. `rows` has the rows of the shop that wait in this Durable Object.
+            ingest: (rows, { orderId, ...part }) => {
+                rows.put(orderId, { ...rows.get(orderId), ...part });
+            },
+            // The rows of another Durable Object arrive. In the root, `rows` has the full result of the shop.
+            merge: (rows, incoming) => {
+                for (const [orderId, part] of incoming) {
+                    rows.put(orderId, { ...rows.get(orderId), ...part });
+                }
+            },
+        },
         maxUnitsPerSecond: 400,
         rateLimit: { binding: this.env.ELASTIC_RATE_LIMITER, limit: 50_000 },
     });
 
-    async reduceIngest(msg: ReducerIngestMessage<number>) {
+    async reduceIngest(msg: ReducerIngestMessage<OrderPart>) {
         return this.#peer.ingest(msg);
     }
-    async reduceMerge(msg: ReducerMergeMessage<number>) {
+    async reduceMerge(msg: ReducerMergeMessage<Order>) {
         return this.#peer.merge(msg);
-    }
-    async reduceGet(key: string) {
-        return this.#peer.get(key);
     }
     async alarm() {
         await this.#peer.alarm();
+    }
+
+    // What `get()` returns. It runs in the root, and you choose what it reads.
+    async reduceGet(shop: string) {
+        return Object.fromEntries(this.#peer.rows(shop).list());
+    }
+    // You can add your own methods.
+    async order(shop: string, orderId: string) {
+        return this.#peer.rows(shop).get(orderId);
     }
 }
 ```
@@ -384,55 +407,73 @@ In your Worker, or in another Durable Object:
 ```ts
 import { ShardedReducerDO } from "durable-utils/do-reducer";
 
-const counters = new ShardedReducerDO(env.COUNTER_DO, {
-    shardGroupName: "counters",
+const orders = new ShardedReducerDO(env.ORDERS_DO, {
+    shardGroupName: "orders",
     ingest: {
         maxUnitsPerSecondPerShard: 400,
         rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
     },
 });
 
-const result = await counters.send([{ key: "page-1", value: 1 }]);
+const result = await orders.send([{ key: "shop-1", value: { orderId: "o-7", status: "paid" } }]);
 // Some 100 ms later:
-const views = await counters.get("page-1");
+const all = await orders.get("shop-1");
+const one = await orders.roots.one("shop-1", async (root) => await root.order("shop-1", "o-7"));
 ```
 
--   **The reducer must be pure, associative, and commutative**, because the writes arrive in any order and grouping.
--   **A write can count two times** after a failed call or a crash. When this is not acceptable, use a reducer that can get a write two times, such as a maximum or a set.
--   When the writes, the merged writes, and the result have different types, use an object with `ingest`, `combine`, and `applyToRoot`.
+All the keys are in one root by default, so one call can also read many keys. With more roots (`numRootShards`), each root has a part of the keys.
 
-### Many rows for each key
+### Rules
 
-One value can have at most 8 MB. When the data of a key can be larger, use a reducer that has many rows for each key. This one splits files into rows of 1 MB:
+-   **The writes arrive in any order and grouping**, so the reducer must be pure, associative, and commutative. In the example, two writes of the same field can arrive in the wrong order. When this can occur, put the time of the write in the row, and keep the newer one.
+-   **A write can arrive two times** after a failed call or a crash. This changes nothing when a row replaces the row with the same ID, as in the example. A sum counts it two times.
+-   **Each function of the reducer runs in a transaction.** When it throws an error, everything that it wrote to the storage is undone, also in your own tables. An error in `ingest` undoes all the writes of the `send()`. The functions must be synchronous.
+-   **One row can have at most 8 MB, and a key can have many rows.** Divide a large write into rows in `ingest`. The rows then arrive in more than one call, so when a reader must know that all of them are there, store their number.
+
+### One value for each key
+
+When one row is enough, `oneValue()` makes the reducer. Its functions get and return the value, and `this.#peer.get(key)` reads it:
 
 ```ts
-const MB = 1_000_000;
+import { oneValue } from "durable-utils/do-reducer";
 
-#peer = new ShardedReducerDOPeer<FilePart, Uint8Array, never>(this.ctx, this.env.FILES_DO, {
-    reducer: {
-        // One write becomes many rows.
-        ingestRows: (rows, { file, bytes }) => {
-            for (let i = 0; i * MB < bytes.length; i++) {
-                rows.put(`${file}/${String(i).padStart(4, "0")}`, bytes.slice(i * MB, (i + 1) * MB));
-            }
-        },
-        // Optional: `mergeRows: (rows, incoming, key) => {}` can make other rows from the waiting rows and the new ones.
-        // The root gets the rows, and writes them to your own table.
-        applyRowsToRoot: (incoming, key) => {
-            for (const [id, bytes] of incoming) {
-                this.ctx.storage.sql.exec("INSERT OR REPLACE INTO chunks VALUES (?, ?, ?)", key, id, bytes);
-            }
-        },
+const counter = oneValue<number>((a, b) => a + b);
+
+// With different types for the writes, the row on its way to the root, and the value in the root:
+type Sum = { sum: number; count: number };
+const average = oneValue<number, Sum, Sum & { average: number }>({
+    ingest: (waiting = { sum: 0, count: 0 }, value) => ({ sum: waiting.sum + value, count: waiting.count + 1 }),
+    merge: (a, b) => ({ sum: a.sum + b.sum, count: a.count + b.count }),
+    applyToRoot: (value = { sum: 0, count: 0, average: 0 }, { sum, count }) => {
+        const total = { sum: value.sum + sum, count: value.count + count };
+        return { ...total, average: total.sum / total.count };
     },
-    // The other options are the same.
 });
 ```
 
-`rows` has the rows of the key that wait in this Durable Object: `get()`, `put()`, `add()`, `delete()`, and `list()`. The library sends them, and deletes them when the next Durable Object has them. Read your table with your own RPC method: `files.roots.one(key, (root) => root.readChunks(key))`.
+`oneValue()` returns an ordinary reducer, so you can write such functions for your own types of rows.
 
--   **Each function runs in a transaction.** When it throws an error, everything that it wrote to the storage is undone, also in your own tables. An error in `ingestRows` undoes all the writes of the `send()`. The functions must be synchronous.
--   **Use an ID that stays the same**, and replace the row in the root. Then a row that arrives two times changes nothing. Rows that `mergeRows` puts under new IDs can count two times.
--   **The rows of a key arrive in more than one call, and in any order.** When a reader must know that all of them are there, store their number.
+### Your own tables in the root
+
+By default, the root uses `merge`, and the library stores the rows. Use `applyToRoot` to store the result in your own way, and read it with any SQL in your RPC methods:
+
+```ts
+reducer: {
+    ingest,
+    merge,
+    applyToRoot: (_, incoming, shop) => {
+        for (const [orderId, { customer = null, status = null }] of incoming) {
+            this.ctx.storage.sql.exec(
+                `INSERT INTO orders (shop, id, customer, status) VALUES (?, ?, ?, ?)
+                ON CONFLICT (shop, id) DO UPDATE SET
+                    customer = COALESCE(excluded.customer, customer),
+                    status = COALESCE(excluded.status, status)`,
+                shop, orderId, customer, status,
+            );
+        }
+    },
+},
+```
 
 ### Writes from a stream
 
@@ -442,7 +483,7 @@ Read the stream in your Worker, or in a Durable Object, and call `send()` many t
 let writes: { key: string; value: number }[] = [];
 const sendBatch = async () => {
     // No shard took a rejected batch, so it is safe to send it again.
-    while (!(await counters.send(writes)).ok) {
+    while (!(await group.send(writes)).ok) {
         await scheduler.wait(100);
     }
     writes = [];

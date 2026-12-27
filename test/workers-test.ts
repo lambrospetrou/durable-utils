@@ -12,12 +12,13 @@ import { WorkBudget, type WorkResult } from "../src/work-budget";
 import {
     type ReducerIngestMessage,
     type ReducerMergeMessage,
+    oneValue,
     ShardedReducerDO,
     ShardedReducerDOPeer,
     type ShardedReducerDOTarget,
 } from "../src/do-reducer";
 import { sendLines } from "./reducer-stream";
-import { apiUsageOperators, type RequestLog, type UsageDelta, type UsageSummary } from "./reducer-api-usage";
+import { apiUsageReducer, type RequestLog, type UsageDelta, type UsageSummary } from "./reducer-api-usage";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
 export class SQLiteDO extends DurableObject {
@@ -65,11 +66,11 @@ export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode
 }
 
 /** The fields that let a test make the reducer fail, and count its calls. */
-abstract class ReducerDO<Input, Row, State>
+abstract class ReducerDO<Input, Row, Result, RootRow = Result>
     extends DurableObject<Env>
-    implements ShardedReducerDOTarget<Input, Row, State>
+    implements ShardedReducerDOTarget<Input, Row, Result>
 {
-    protected abstract peer: ShardedReducerDOPeer<Input, Row, State>;
+    protected abstract peer: ShardedReducerDOPeer<Input, Row, RootRow>;
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
@@ -112,9 +113,9 @@ abstract class ReducerDO<Input, Row, State>
     /** The rows in storage that wait for the next Durable Object, from the oldest. */
     waitingRows(): { key: string; id: string; row: unknown }[] {
         const prefix = "__du_reducer:p:";
-        return [...this.ctx.storage.kv.list<{ v: unknown }>({ prefix })].map(([storageKey, { v }]) => {
+        return [...this.ctx.storage.kv.list({ prefix })].map(([storageKey, row]) => {
             const [, length, rest] = /^\d+:(\d+):([^]*)$/.exec(storageKey.slice(prefix.length))!;
-            return { key: rest!.slice(0, Number(length)), id: rest!.slice(Number(length)), row: v };
+            return { key: rest!.slice(0, Number(length)), id: rest!.slice(Number(length)), row };
         });
     }
 
@@ -150,11 +151,11 @@ abstract class ReducerDO<Input, Row, State>
     }
 
     async reduceDelete(key: string) {
-        return this.peer.delete(key);
+        this.peer.delete(key);
     }
 
-    async reduceGet(key: string) {
-        return this.peer.get(key);
+    async reduceGet(key: string): Promise<Result | undefined> {
+        return this.peer.get(key) as Result | undefined;
     }
 
     async alarm() {
@@ -165,7 +166,7 @@ abstract class ReducerDO<Input, Row, State>
 
 export class CounterReducerDO extends ReducerDO<number, number, number> {
     protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.CounterReducerDO, {
-        reducer: (a, b) => a + b,
+        reducer: oneValue((a, b) => a + b),
         maxUnitsPerSecond: 1_000,
         rateLimit: this.rateLimit,
         maxPendingRows: 100,
@@ -175,7 +176,7 @@ export class CounterReducerDO extends ReducerDO<number, number, number> {
 
 export class MemoryCounterReducerDO extends ReducerDO<number, number, number> {
     protected peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.MemoryCounterReducerDO, {
-        reducer: (a, b) => a + b,
+        reducer: oneValue((a, b) => a + b),
         maxUnitsPerSecond: 1_000,
         rateLimit: this.rateLimit,
         durability: "memory",
@@ -187,25 +188,26 @@ export class ApiUsageReducerDO extends ReducerDO<RequestLog, UsageDelta, UsageSu
         this.ctx,
         this.env.ApiUsageReducerDO,
         {
-            reducer: apiUsageOperators,
+            reducer: apiUsageReducer,
             maxUnitsPerSecond: 1_000,
             rateLimit: this.rateLimit,
         },
     );
 }
 
-/** The set of all the cities. Each write is a batch of names, and the root has one row for each city. */
+/** The set of all the cities. Each write is a batch of names, and the root has one row for each city in its own table. */
 export class CitiesReducerDO extends ReducerDO<string[], Set<string>, never> {
     protected peer = new ShardedReducerDOPeer<string[], Set<string>, never>(this.ctx, this.env.CitiesReducerDO, {
         reducer: {
-            ingest: (delta, cities) => new Set([...(delta ?? []), ...cities]),
-            combine: (a, b) => new Set([...a, ...b]),
-            applyToRoot: (_state, delta) => {
+            ...oneValue<string[], Set<string>>({
+                ingest: (waiting, cities) => new Set([...(waiting ?? []), ...cities]),
+                merge: (a, b) => new Set([...a, ...b]),
+            }),
+            applyToRoot: (_, incoming) => {
                 const sql = this.#sql();
-                for (const city of delta) {
-                    sql.exec("INSERT OR IGNORE INTO cities VALUES (?)", city);
+                for (const [, cities] of incoming) {
+                    for (const city of cities) sql.exec("INSERT OR IGNORE INTO cities VALUES (?)", city);
                 }
-                return undefined;
             },
         },
         maxUnitsPerSecond: 1_000,
@@ -228,6 +230,32 @@ export class CitiesReducerDO extends ReducerDO<string[], Set<string>, never> {
     }
 }
 
+export type Order = { customer?: string; status?: string; total?: number | null };
+export type OrderPart = { orderId: string } & Order;
+
+/** The orders of a shop. Each write has some fields of an order, and the root has all of them. */
+export class OrdersReducerDO extends ReducerDO<OrderPart, Order, Record<string, Order>, Order> {
+    protected peer = new ShardedReducerDOPeer<OrderPart, Order>(this.ctx, this.env.OrdersReducerDO, {
+        reducer: {
+            ingest: (rows, { orderId, ...part }) => rows.put(orderId, { ...rows.get(orderId), ...part }),
+            merge: (rows, incoming) => {
+                for (const [orderId, part] of incoming) rows.put(orderId, { ...rows.get(orderId), ...part });
+            },
+        },
+        maxUnitsPerSecond: 1_000,
+        rateLimit: this.rateLimit,
+    });
+
+    override async reduceGet(shop: string) {
+        const orders = Object.fromEntries(this.peer.rows(shop).list());
+        return Object.keys(orders).length > 0 ? orders : undefined;
+    }
+
+    order(shop: string, orderId: string) {
+        return this.peer.rows(shop).get(orderId);
+    }
+}
+
 export type FilePart = { file: string; bytes: Uint8Array };
 export const CHUNK_BYTES = 1_000_000;
 export const PACK_SIZE = 100;
@@ -243,7 +271,7 @@ export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | n
         this.env.RowsReducerDO,
         {
             reducer: {
-                ingestRows: (rows, input) => {
+                ingest: (rows, input) => {
                     if (Array.isArray(input)) {
                         rows.add(input);
                     } else {
@@ -252,9 +280,9 @@ export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | n
                             rows.put(`${input.file}/${String(i).padStart(4, "0")}`, chunk);
                         }
                     }
-                    return this.#log("ingestRows");
+                    return this.#log("ingest");
                 },
-                mergeRows: (rows, incoming) => {
+                merge: (rows, incoming) => {
                     const events: number[] = [];
                     for (const [id, row] of incoming) {
                         if (Array.isArray(row)) events.push(...row);
@@ -267,14 +295,14 @@ export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | n
                         }
                     }
                     for (let i = 0; i < events.length; i += PACK_SIZE) rows.add(events.slice(i, i + PACK_SIZE));
-                    return this.#log("mergeRows");
+                    return this.#log("merge");
                 },
-                applyRowsToRoot: (incoming, key) => {
+                applyToRoot: (_, incoming, key) => {
                     for (const [id, row] of incoming) {
                         const [bytes, events] = Array.isArray(row) ? [null, JSON.stringify(row)] : [row, null];
                         this.#sql().exec("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", key, id, bytes, events);
                     }
-                    return this.#log("applyRowsToRoot");
+                    return this.#log("applyToRoot");
                 },
             },
             maxUnitsPerSecond: 1_000,

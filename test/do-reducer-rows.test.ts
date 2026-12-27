@@ -32,10 +32,14 @@ async function* allCities(group: CityGroup, pageSize = 10_000): AsyncGenerator<s
     }
 }
 
+// Some tests leave rows that no target takes. Their Durable Objects still log errors while the test runner stops, and the runner
+// fails after a log at that time.
+vi.spyOn(console, "error").mockImplementation(() => {});
+
 const until = (assertion: () => Promise<void>, timeout = 5_000) => vi.waitFor(assertion, { timeout, interval: 50 });
 
 describe("ShardedReducerDO with a table in the root", { timeout: 30_000 }, () => {
-    it("should keep one row for each city, and no value", async ({ expect }) => {
+    it("should keep one row for each city, and no row of the library", async ({ expect }) => {
         const group = cityGroup(64);
         await Promise.all([
             add(group, ["Athens", "London", "Paris"]),
@@ -89,7 +93,47 @@ describe("ShardedReducerDO with a table in the root", { timeout: 30_000 }, () =>
     });
 });
 
-describe("ShardedReducerDO with a `RowReducer`", { timeout: 40_000 }, () => {
+describe("ShardedReducerDO with parts of rows", { timeout: 30_000 }, () => {
+    const orderGroup = (minShards: number) =>
+        new ShardedReducerDO(env.OrdersReducerDO, {
+            shardGroupName: crypto.randomUUID(),
+            flushIntervalMs: 20,
+            ingest: {
+                minShards,
+                maxUnitsPerSecondPerShard: 1_000,
+                rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+            },
+        });
+
+    // With 512 shards, almost all the parts go through a merge shard.
+    it.for([1, 512])("should bring the parts of %d shards together in the root", async (minShards, { expect }) => {
+        const group = orderGroup(minShards);
+        const ids = Array.from({ length: 30 }, (_, i) => `order-${String(i).padStart(2, "0")}`);
+        const parts = ids.flatMap((orderId, i) => [
+            { orderId, customer: `c${i}` },
+            { orderId, status: "paid" },
+            { orderId, total: i === 0 ? null : i },
+        ]);
+        await Promise.all(parts.map(async (value) => expect((await group.send([{ key: "s", value }])).ok).toBe(true)));
+        await group.send([{ key: "s2", value: { orderId: "other", total: 1 } }]);
+
+        const expected = Object.fromEntries(
+            ids.map((id, i) => [id, { customer: `c${i}`, status: "paid", total: i === 0 ? null : i }]),
+        );
+        await until(async () => expect(await group.get("s")).toEqual(expected));
+        expect(Object.keys((await group.get("s"))!)).toEqual(ids);
+        expect(await group.roots.one("s", async (root) => await root.order("s", "order-07"))).toEqual(
+            expected["order-07"],
+        );
+        await until(async () => expect(await group.get("s2")).toEqual({ other: { total: 1 } }));
+
+        await group.roots.one("s", (root) => root.reduceDelete("s"));
+        expect(await group.get("s")).toBeUndefined();
+        expect(await group.get("s2")).toEqual({ other: { total: 1 } });
+    });
+});
+
+describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, () => {
     const rowGroup = (flushIntervalMs = 20) => {
         const name = crypto.randomUUID();
         const stub = (shard: string) => env.RowsReducerDO.getByName(`${name}-${shard}`);
@@ -233,7 +277,7 @@ describe("ShardedReducerDO with a `RowReducer`", { timeout: 40_000 }, () => {
 
             await root.fail();
             expect(await root.reduceMerge(toRoot as any)).toMatchObject({ ok: true, value: [] });
-            expect(await root.log()).toEqual(["applyRowsToRoot"]);
+            expect(await root.log()).toEqual(["applyToRoot"]);
             expect(await root.packs("k")).toEqual([[1]]);
         },
     );

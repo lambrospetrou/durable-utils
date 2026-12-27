@@ -33,6 +33,10 @@ function keysForRoots(numRootShards: number): string[] {
     });
 }
 
+// Some tests leave rows that no target takes. Their Durable Objects still log errors while the test runner stops, and the runner
+// fails after a log at that time.
+vi.spyOn(console, "error").mockImplementation(() => {});
+
 const until = (assertion: () => Promise<void>, timeout = 5_000) => vi.waitFor(assertion, { timeout, interval: 20 });
 
 // The tests start many Durable Objects at the same time, so they are slow on a busy machine. `until` finds the values that
