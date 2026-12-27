@@ -3,6 +3,8 @@
 ## Unreleased
 
 -   Added the optional `rateLimit` option to `WorkBudget`. The Durable Object then also counts its units with a rate limiting binding, so a restart does not give it new units in the same second. It is for Durable Objects that restart often.
+-   Fixed `isErrorRetryable()` to return `false` instead of `undefined` for errors without the `retryable` flag. Before, `tryN()` retried such errors when it used `isErrorRetryable` as `isRetryable`.
+-   Fixed `tryN()` to stop when `isRetryable` returns a falsy value other than `false`.
 
 ## 0.4.0 (2026-12-25)
 
