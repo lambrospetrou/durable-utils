@@ -65,11 +65,11 @@ export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode
 }
 
 /** The fields that let a test make the reducer fail, and count its calls. */
-abstract class ReducerDO<Input, Delta, State>
+abstract class ReducerDO<Input, Row, State>
     extends DurableObject<Env>
-    implements ShardedReducerDOTarget<Input, Delta, State>
+    implements ShardedReducerDOTarget<Input, Row, State>
 {
-    protected abstract peer: ShardedReducerDOPeer<Input, Delta, State>;
+    protected abstract peer: ShardedReducerDOPeer<Input, Row, State>;
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
@@ -142,7 +142,7 @@ abstract class ReducerDO<Input, Delta, State>
         return this.peer.ingest(msg);
     }
 
-    async reduceMerge(msg: ReducerMergeMessage<Delta>) {
+    async reduceMerge(msg: ReducerMergeMessage<Row>) {
         this.#calls.merge++;
         await this.#hold.promise;
         if (this.#failMerges) throw new Error("simulated merge error");

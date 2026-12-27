@@ -215,7 +215,7 @@ describe("ShardedReducerDO with a `RowReducer`", { timeout: 40_000 }, () => {
             expect(await ingest.waitingRows()).toEqual([]);
 
             await merge.fail(failure);
-            const toMerge = { route: { ...route, viaMergeShard: false }, deltas: [["k", [["a", [1]]]]] } as const;
+            const toMerge = { route: { ...route, viaMergeShard: false }, keys: [["k", [["a", [1]]]]] } as const;
             expect(await merge.reduceMerge(structuredClone(toMerge) as any)).toMatchObject({
                 ok: true,
                 value: [["k", expect.stringContaining(error)]],
@@ -224,7 +224,7 @@ describe("ShardedReducerDO with a `RowReducer`", { timeout: 40_000 }, () => {
             expect(await merge.waitingRows()).toEqual([]);
 
             await root.fail(failure);
-            const toRoot = { deltas: [["k", [["a", [1]]]]] };
+            const toRoot = { keys: [["k", [["a", [1]]]]] };
             expect(await root.reduceMerge(toRoot as any)).toMatchObject({
                 value: [["k", expect.stringContaining(error)]],
             });

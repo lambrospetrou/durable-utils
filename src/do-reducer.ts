@@ -47,13 +47,13 @@ const DIRECT_SHARDS = 16;
 const MIN_MERGE_SHARDS = 16;
 const MAX_MERGE_SHARDS = 256;
 
-/** Where the deltas go. It travels with each message, because a Durable Object cannot get options when it starts. */
+/** Where the rows go. It travels with each message, because a Durable Object cannot get options when it starts. */
 export interface ReducerRoute {
     group: string;
     numRootShards: number;
     flushIntervalMs: number;
     locationHint?: DurableObjectLocationHint;
-    /** The deltas go to a merge shard, and not to the roots. */
+    /** The rows go to a merge shard, and not to the roots. */
     viaMergeShard: boolean;
 }
 
@@ -67,29 +67,29 @@ export interface ReducerIngestMessage<Input> {
     writes: ReducerWrite<Input>[];
 }
 
-export interface ReducerMergeMessage<Delta> {
-    /** Only a merge shard gets a route. A root keeps the deltas. */
+export interface ReducerMergeMessage<Row> {
+    /** Only a merge shard gets a route. A root keeps the rows. */
     route?: ReducerRoute;
-    deltas: [key: string, rows: ReducerRow<Delta>[]][];
+    keys: [key: string, rows: ReducerRow<Row>[]][];
 }
 
 export type ReducerRow<Row> = [id: string, row: Row];
 
-/** A delta that the Durable Object did not take, for example because the value is too large for its storage. */
-export type RefusedDelta = [key: string, error: string];
+/** A key with rows that the Durable Object did not take, for example because they are too large for its storage. */
+export type RefusedKey = [key: string, error: string];
 
 /**
  * The RPC methods of your Durable Object class. Each one calls the method of `ShardedReducerDOPeer` with the same purpose.
  */
-export interface ShardedReducerDOTarget<Input, Delta = Input, State = Delta> extends Rpc.DurableObjectBranded {
+export interface ShardedReducerDOTarget<Input, Row = Input, State = Row> extends Rpc.DurableObjectBranded {
     reduceIngest(msg: ReducerIngestMessage<Input>): Promise<WorkResult<void>>;
-    reduceMerge(msg: ReducerMergeMessage<Delta>): Promise<WorkResult<RefusedDelta[]>>;
+    reduceMerge(msg: ReducerMergeMessage<Row>): Promise<WorkResult<RefusedKey[]>>;
     reduceGet(key: string): Promise<State | undefined>;
 }
 
 /**
- * The functions of a reducer that has different types for the writes, the deltas, and the value.
- * They must not change their arguments.
+ * The functions of a reducer that has different types for the writes, the deltas, and the value. A delta has the writes of one
+ * key that are on their way to its root. The functions must not change their arguments.
  */
 export interface ReducerOperators<Input, Delta = Input, State = Delta> {
     /** Adds a write to the delta of its key. Return `undefined` to drop the write. An error rejects the full `send()`. */
@@ -235,16 +235,16 @@ class RowsView<Row> implements ReducerRows<Row> {
     }
 }
 
-export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta> {
+export interface ShardedReducerDOPeerOptions<Input, Row = Input, State = Row> {
     /**
      * - One merge function, when the writes, the deltas, and the value have the same type.
-     * - `ReducerOperators`, when the types are different.
-     * - `RowReducer`, when a key has many rows. `Delta` is the type of a row.
+     * - `ReducerOperators`, when the types are different. `Row` is the type of a delta, because a delta is the one row of its key.
+     * - `RowReducer`, when a key has many rows.
      */
     reducer:
-        | RowReducer<Input, Delta>
-        | ReducerOperators<Input, Delta, State>
-        | ((a: Input & Delta & State, b: Input & Delta & State) => State);
+        | RowReducer<Input, Row>
+        | ReducerOperators<Input, Row, State>
+        | ((a: Input & Row & State, b: Input & Row & State) => State);
 
     /**
      * The writes per second that one ingest shard takes, before it rejects them. See `maxUnitsPerSecond` of `WorkBudget`.
@@ -264,7 +264,7 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
     durability?: "storage" | "memory";
 
     /**
-     * A shard rejects writes, and the deltas of other shards, while this number of rows wait. So an outage of a root reaches
+     * A shard rejects writes, and the rows of other shards, while this number of rows wait. So an outage of a root reaches
      * the callers, and does not use all the memory. A key without `RowReducer` has 1 or 2 rows. Defaults to 10,000.
      */
     maxPendingRows?: number;
@@ -294,10 +294,10 @@ export interface ReducerNamespace {
  * The part of a `ShardedReducerDO` group that runs in your Durable Object class. It owns the alarm of the Durable Object.
  * The class must use the SQLite storage backend.
  */
-export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
+export class ShardedReducerDOPeer<Input, Row = Input, State = Row> {
     #ctx: DurableObjectState;
     #namespace: DurableObjectNamespace<undefined>;
-    #reducer: Required<RowReducer<Input, Delta>>;
+    #reducer: Required<RowReducer<Input, Row>>;
     #budget: WorkBudget;
     #maxUnitsPerSecond: number;
     #rateLimit: ElasticShardedDOOptions["rateLimit"];
@@ -326,7 +326,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     constructor(
         ctx: DurableObjectState,
         namespace: ReducerNamespace,
-        options: ShardedReducerDOPeerOptions<Input, Delta, State>,
+        options: ShardedReducerDOPeerOptions<Input, Row, State>,
     ) {
         const { reducer, maxPendingRows = 10_000, maxRowsPerBatch = 500 } = options;
         assertPositiveInteger("maxPendingRows", maxPendingRows);
@@ -364,7 +364,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         ingest,
         combine,
         applyToRoot,
-    }: ReducerOperators<Input, Delta, State>): Required<RowReducer<Input, Delta>> {
+    }: ReducerOperators<Input, Row, State>): Required<RowReducer<Input, Row>> {
         const { kv } = this.#ctx.storage;
         return {
             ingestRows: (rows, input, key) => {
@@ -403,11 +403,11 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         });
     }
 
-    /** Takes the deltas of another Durable Object of the group. Call it from `reduceMerge()`. */
-    async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<WorkResult<RefusedDelta[]>> {
-        /** One delta that fails must not stop the others. */
-        const takeEach = (take: (key: string, rows: ReducerRow<Delta>[]) => void): RefusedDelta[] =>
-            deltas.flatMap(([key, rows]) => {
+    /** Takes the rows of another Durable Object of the group. Call it from `reduceMerge()`. */
+    async merge({ route, keys }: ReducerMergeMessage<Row>): Promise<WorkResult<RefusedKey[]>> {
+        /** One key that fails must not stop the others. */
+        const takeEach = (take: (key: string, rows: ReducerRow<Row>[]) => void): RefusedKey[] =>
+            keys.flatMap(([key, rows]) => {
                 try {
                     take(key, rows);
                     return [];
@@ -438,12 +438,12 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         return this.#ctx.storage.kv.get<Box<State>>(this.#stateKey(key))?.v;
     }
 
-    /** Deletes the value of a key, on its root. The deltas that are on their way create it again. */
+    /** Deletes the value of a key, on its root. The rows that are on their way create it again. */
     delete(key: string): boolean {
         return this.#ctx.storage.kv.delete(this.#stateKey(key));
     }
 
-    /** Sends the deltas that the instance before this one left in storage. Call it from `alarm()`. */
+    /** Sends the rows that the instance before this one left in storage. Call it from `alarm()`. */
     async alarm(): Promise<void> {
         this.#hasAlarm = false;
         this.#load();
@@ -470,7 +470,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         const now = Date.now();
         const batches = new Map<
             string,
-            { target: string; size: number; rows: number; deltas: Map<string, ReducerRow<Delta>[]> }
+            { target: string; size: number; numRows: number; keys: Map<string, ReducerRow<Row>[]> }
         >();
         let isBatchFull = false;
         for (const [key, sets] of this.#keys) {
@@ -487,11 +487,11 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             const batch = batches.get(lane) ?? {
                 target,
                 size: 0,
-                rows: 0,
-                deltas: new Map<string, ReducerRow<Delta>[]>(),
+                numRows: 0,
+                keys: new Map<string, ReducerRow<Row>[]>(),
             };
             batches.set(lane, batch);
-            if (batch.rows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
+            if (batch.numRows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
                 isBatchFull = true;
                 continue;
             }
@@ -499,29 +499,29 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 sets.sent = sets.open;
                 sets.open = undefined;
             }
-            const rows: ReducerRow<Delta>[] = [];
+            const rows: ReducerRow<Row>[] = [];
             for (const id of sets.sent!.rows) {
-                if (batch.rows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
+                if (batch.numRows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
                     isBatchFull = true;
                     break;
                 }
-                const row = this.#rows.get<Box<Delta>>(this.#rowKey(key, sets.sent!, id))!.v;
+                const row = this.#rows.get<Box<Row>>(this.#rowKey(key, sets.sent!, id))!.v;
                 rows.push([id, row]);
-                batch.rows++;
+                batch.numRows++;
                 batch.size += sizeOf(row);
             }
-            batch.deltas.set(key, rows);
+            batch.keys.set(key, rows);
         }
-        // No delta goes there now, for example because the number of roots changed. Its time in the past must not start a flush.
+        // No row goes there now, for example because the number of roots changed. Its time in the past must not start a flush.
         for (const [lane, { retryAt }] of this.#failing) {
             if (retryAt <= now && !batches.has(lane)) {
                 this.#failing.delete(lane);
             }
         }
 
-        await Promise.all(Array.from(batches, ([lane, { target, deltas }]) => this.#send(route, lane, target, deltas)));
+        await Promise.all(Array.from(batches, ([lane, { target, keys }]) => this.#send(route, lane, target, keys)));
 
-        // The writes that arrived during the flush have set a timer. The rest of the deltas need one here.
+        // The writes that arrived during the flush have set a timer. The rest of the rows need one here.
         const retryAt = Math.min(...Array.from(this.#failing.values(), (failing) => failing.retryAt));
         const nextAt = isBatchFull ? Date.now() : retryAt;
         if (nextAt < Infinity) {
@@ -534,7 +534,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         route: ReducerRoute,
         lane: string,
         target: string,
-        batch: Map<string, ReducerRow<Delta>[]>,
+        batch: Map<string, ReducerRow<Row>[]>,
     ): Promise<void> {
         const { locationHint, viaMergeShard, flushIntervalMs } = route;
         const failed = (failedLane: string, error: unknown) => {
@@ -556,9 +556,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         let delivered: string[] = [];
         try {
             const merge = (stub: unknown, toRoute?: ReducerRoute) =>
-                (stub as ShardedReducerDOTarget<Input, Delta, State>).reduceMerge({
+                (stub as ShardedReducerDOTarget<Input, Row, State>).reduceMerge({
                     route: toRoute,
-                    deltas: [...batch],
+                    keys: [...batch],
                 });
             const result = viaMergeShard
                 ? await new ElasticShardedDO(this.#namespace, {
@@ -621,7 +621,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
     }
 
-    /** Stores what a delta needs before it can wait in this Durable Object. */
+    /** Stores what a row needs before it can wait in this Durable Object. */
     async #prepare(route: ReducerRoute): Promise<void> {
         if (JSON.stringify(route) !== JSON.stringify(this.#route)) {
             if (this.#durable) {
@@ -629,20 +629,20 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             }
             this.#route = route;
         }
-        // Before the deltas, so that a delta in storage never waits without an alarm.
+        // Before the rows, so that a row in storage never waits without an alarm.
         await this.#ensureAlarm();
     }
 
     /** Lets the reducer change the open rows of the keys, in one transaction. */
-    #change<E extends { key: string }>(entries: E[], change: (rows: ReducerRows<Delta>, entry: E) => void): void {
-        const views = new Map<string, RowsView<Delta>>();
+    #change<E extends { key: string }>(entries: E[], change: (rows: ReducerRows<Row>, entry: E) => void): void {
+        const views = new Map<string, RowsView<Row>>();
         this.#ctx.storage.transactionSync(() => {
             for (const entry of entries) {
                 const { key } = entry;
                 let view = views.get(key);
                 if (!view) {
                     const set = this.#keys.get(key)?.open ?? { id: this.#nextSetId++, rows: new Set() };
-                    view = new RowsView(set, (id) => this.#rows.get<Box<Delta>>(this.#rowKey(key, set, id))?.v);
+                    view = new RowsView(set, (id) => this.#rows.get<Box<Row>>(this.#rowKey(key, set, id))?.v);
                     views.set(key, view);
                 }
                 assertSync(change(view, entry));
@@ -650,7 +650,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             for (const [key, { set, changes }] of views) {
                 for (const [id, row] of changes) {
                     if (row !== undefined) {
-                        this.#rows.put<Box<Delta>>(this.#rowKey(key, set, id), { v: row });
+                        this.#rows.put<Box<Row>>(this.#rowKey(key, set, id), { v: row });
                     } else if (set.rows.has(id)) {
                         this.#rows.delete(this.#rowKey(key, set, id));
                     }
@@ -682,7 +682,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         const { kv } = this.#ctx.storage;
         this.#route = kv.get<ReducerRoute>(`${this.#prefix}route`);
         const prefix = `${this.#prefix}p:`;
-        for (const [storageKey, box] of kv.list<Box<Delta>>({ prefix })) {
+        for (const [storageKey, box] of kv.list<Box<Row>>({ prefix })) {
             const [, setId, keyLength, keyAndRow] = /^(\d+):(\d+):([^]*)$/.exec(storageKey.slice(prefix.length))!;
             const key = keyAndRow!.slice(0, Number(keyLength));
             const id = Number(setId);
