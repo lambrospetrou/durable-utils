@@ -24,6 +24,9 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
  * A timer in memory starts each flush, because an alarm costs a request and a row. The alarm is only for the deltas in storage
  * of a Durable Object that stopped before its timer.
  *
+ * A key has one value, or many rows with a `RowReducer`. Each row waits in the storage on its own, so the data of a key can be
+ * larger than one value.
+ *
  * - The reducer must be pure, associative, and commutative, because the deltas arrive in any order and grouping.
  * - A root can apply a delta two times, when a call fails after the root applied it. Use an idempotent reducer, such as
  *   max or set union, when this is not acceptable.
@@ -36,6 +39,8 @@ import { WorkBudget, type WorkResult } from "./work-budget.js";
 const MAX_BACKOFF_MS = 10_000;
 /** The alarm is this much later than the flush. While there is traffic, the Durable Object runs one alarm in this time. */
 const FALLBACK_ALARM_MS = 5_000;
+/** A batch gets no more rows after this size. One RPC call can have 32 MiB, and one row 8 MB. */
+const MAX_BATCH_BYTES = 8_000_000;
 /** The ingest shards below this number send to the roots. */
 const DIRECT_SHARDS = 16;
 /** Each ingest shard makes few calls, so it is slow to find out how wide the merge group must be. Thus the group starts with some shards. */
@@ -65,8 +70,10 @@ export interface ReducerIngestMessage<Input> {
 export interface ReducerMergeMessage<Delta> {
     /** Only a merge shard gets a route. A root keeps the deltas. */
     route?: ReducerRoute;
-    deltas: [key: string, delta: Delta][];
+    deltas: [key: string, rows: ReducerRow<Delta>[]][];
 }
+
+export type ReducerRow<Row> = [id: string, row: Row];
 
 /** A delta that the Durable Object did not take, for example because the value is too large for its storage. */
 export type RefusedDelta = [key: string, error: string];
@@ -99,9 +106,145 @@ export interface ReducerOperators<Input, Delta = Input, State = Delta> {
     applyToRoot: (state: State | undefined, delta: Delta, key: string) => State | undefined;
 }
 
+/**
+ * The rows of one key that wait in this Durable Object for the next send. A row can be anything that `ctx.storage.kv` can
+ * store. Do not change a row that you get: put a new one.
+ *
+ * The rows that the Durable Object sends at this moment are not here. A `put` with the ID of such a row makes a new row, which
+ * the next send has.
+ */
+export interface ReducerRows<Row> {
+    get(id: string): Row | undefined;
+    put(id: string, row: Row): void;
+    /** Puts a row with a new unique ID, and returns the ID. */
+    add(row: Row): string;
+    delete(id: string): void;
+    /** Reads one row at a time from the storage. */
+    list(): Iterable<ReducerRow<Row>>;
+}
+
+/**
+ * A reducer that has many rows for each key, for example when the data of one key is larger than one value can be.
+ *
+ * - Each function runs in a transaction. An error undoes everything that it wrote to the storage of the Durable Object, also
+ *   to your own tables. The functions must be synchronous.
+ * - The rows of a key can arrive at the root in more than one call. They arrive in any order, also two versions of one row.
+ * - A row can arrive two times, with the same ID. This changes nothing when the root replaces the row with this ID. But rows
+ *   that `mergeRows` puts under new IDs can count two times.
+ */
+export interface RowReducer<Input, Row> {
+    /** Changes the waiting rows for one write. An error rejects the full `send()`, and undoes all its writes. */
+    ingestRows: (rows: ReducerRows<Row>, input: Input, key: string) => void;
+    /** Changes the waiting rows of a merge shard for the rows that arrived. The default puts each row under its ID. */
+    mergeRows?: (rows: ReducerRows<Row>, incoming: ReducerRow<Row>[], key: string) => void;
+    /** Writes the rows that arrived to your own tables in the root. Read them with your own RPC method. */
+    applyRowsToRoot: (incoming: ReducerRow<Row>[], key: string) => void;
+}
+
+interface RowSet {
+    /** It is in the storage key, so that the same row can be in two sets. */
+    id: number;
+    rows: Set<string>;
+}
+
+/** The waiting rows of a key. The reducer changes the open set. The sent set stays the same until another Durable Object has it. */
+interface RowSets {
+    sent?: RowSet;
+    open?: RowSet;
+}
+
+/** An estimate of the bytes of a row in an RPC message. A value can have a reference to itself, so `seen` stops the recursion. */
+function sizeOf(value: unknown, seen = new Set<unknown>()): number {
+    if (typeof value === "string") {
+        return value.length;
+    }
+    if (typeof value !== "object" || value === null || seen.has(value)) {
+        return 8;
+    }
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+        return value.byteLength;
+    }
+    seen.add(value);
+    const isList = value instanceof Map || value instanceof Set || Array.isArray(value);
+    let size = 8;
+    for (const item of isList ? value : Object.entries(value)) {
+        // The entries of a map and an object are arrays.
+        size += sizeOf(item, seen);
+    }
+    return size;
+}
+
+/** The same functions as `ctx.storage.kv`, but in memory. */
+function memoryRows(): Pick<SyncKvStorage, "get" | "put" | "delete"> {
+    const rows = new Map<string, unknown>();
+    return {
+        get: <T>(key: string) => rows.get(key) as T | undefined,
+        put: (key, value) => void rows.set(key, value),
+        delete: (key) => rows.delete(key),
+    };
+}
+
+/** The functions run in a transaction, which ends before the first `await`. */
+function assertSync(result: unknown): void {
+    if (result instanceof Promise) {
+        // The error below is the only one that the caller must see.
+        result.catch(() => {});
+        throw new Error("The functions of a reducer must be synchronous");
+    }
+}
+
+/** The changes of the reducer to the open rows of a key. They are in memory, so a row that changes often is one write. */
+class RowsView<Row> implements ReducerRows<Row> {
+    /** `undefined` is a deleted row. */
+    readonly changes = new Map<string, Row | undefined>();
+
+    constructor(
+        readonly set: RowSet,
+        readonly read: (id: string) => Row | undefined,
+    ) {}
+
+    get(id: string): Row | undefined {
+        if (this.changes.has(id)) {
+            return this.changes.get(id);
+        }
+        return this.set.rows.has(id) ? this.read(id) : undefined;
+    }
+
+    put(id: string, row: Row): void {
+        this.changes.set(id, row);
+    }
+
+    add(row: Row): string {
+        const id = crypto.randomUUID();
+        this.put(id, row);
+        return id;
+    }
+
+    delete(id: string): void {
+        this.changes.set(id, undefined);
+    }
+
+    *list(): Iterable<ReducerRow<Row>> {
+        // A copy, because the reducer can change the rows in its loop.
+        for (const id of new Set([...this.set.rows, ...this.changes.keys()])) {
+            const row = this.get(id);
+            if (row !== undefined) {
+                yield [id, row];
+            }
+        }
+    }
+}
+
 export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta> {
-    /** One merge function when the writes, the deltas, and the value have the same type. */
-    reducer: ReducerOperators<Input, Delta, State> | ((a: Input & Delta & State, b: Input & Delta & State) => State);
+    /**
+     * - One merge function, when the writes, the deltas, and the value have the same type.
+     * - `ReducerOperators`, when the types are different.
+     * - `RowReducer`, when a key has many rows. `Delta` is the type of a row.
+     */
+    reducer:
+        | RowReducer<Input, Delta>
+        | ReducerOperators<Input, Delta, State>
+        | ((a: Input & Delta & State, b: Input & Delta & State) => State);
 
     /**
      * The writes per second that one ingest shard takes, before it rejects them. See `maxUnitsPerSecond` of `WorkBudget`.
@@ -121,13 +264,13 @@ export interface ShardedReducerDOPeerOptions<Input, Delta = Input, State = Delta
     durability?: "storage" | "memory";
 
     /**
-     * An ingest shard rejects writes, and the deltas of other shards, while this number of keys wait. So an outage of a root
-     * reaches the callers, and does not use all the memory. Defaults to 10,000.
+     * A shard rejects writes, and the deltas of other shards, while this number of rows wait. So an outage of a root reaches
+     * the callers, and does not use all the memory. A key without `RowReducer` has 1 or 2 rows. Defaults to 10,000.
      */
-    maxPendingKeys?: number;
+    maxPendingRows?: number;
 
-    /** The largest number of keys in one call to another shard. Defaults to 500. */
-    maxKeysPerBatch?: number;
+    /** The largest number of rows in one call to another shard. Defaults to 500. */
+    maxRowsPerBatch?: number;
 
     /** The prefix of the storage keys. Defaults to `__du_reducer:`. */
     storagePrefix?: string;
@@ -154,13 +297,13 @@ export interface ReducerNamespace {
 export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #ctx: DurableObjectState;
     #namespace: DurableObjectNamespace<undefined>;
-    #operators: ReducerOperators<Input, Delta, State>;
+    #reducer: Required<RowReducer<Input, Delta>>;
     #budget: WorkBudget;
     #maxUnitsPerSecond: number;
     #rateLimit: ElasticShardedDOOptions["rateLimit"];
     #durable: boolean;
-    #maxPendingKeys: number;
-    #maxKeysPerBatch: number;
+    #maxPendingRows: number;
+    #maxRowsPerBatch: number;
     #prefix: string;
 
     #isLoaded = false;
@@ -171,21 +314,23 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
     #timerAt = Infinity;
     /** The last flush. The next one waits for it. */
     #flushing: Promise<void> = Promise.resolve();
-    /** The deltas that wait for the next flush. */
-    #pending = new Map<string, Delta>();
-    /** The deltas of the flush that runs now. Storage has `combine(inflight, pending)` for each key. */
-    #inflight = new Map<string, Delta>();
+    /** The IDs of the waiting rows of each key. The rows are in `#rows`. */
+    #keys = new Map<string, RowSets>();
+    #numRows = 0;
+    #nextSetId = 0;
+    /** Where the rows wait: in storage, or in memory. */
+    #rows: Pick<SyncKvStorage, "get" | "put" | "delete">;
     /** The targets that failed or rejected the last call, and `<target>/<key>` for each key that its target refused. */
-    #failing = new Map<string, { failures: number; retryAt: number; maxKeys?: number }>();
+    #failing = new Map<string, { failures: number; retryAt: number; maxRows?: number }>();
 
     constructor(
         ctx: DurableObjectState,
         namespace: ReducerNamespace,
         options: ShardedReducerDOPeerOptions<Input, Delta, State>,
     ) {
-        const { reducer, maxPendingKeys = 10_000, maxKeysPerBatch = 500 } = options;
-        assertPositiveInteger("maxPendingKeys", maxPendingKeys);
-        assertPositiveInteger("maxKeysPerBatch", maxKeysPerBatch);
+        const { reducer, maxPendingRows = 10_000, maxRowsPerBatch = 500 } = options;
+        assertPositiveInteger("maxPendingRows", maxPendingRows);
+        assertPositiveInteger("maxRowsPerBatch", maxRowsPerBatch);
         this.#ctx = ctx;
         // The other Durable Objects of the group are in the jurisdiction of this one.
         const jurisdiction = ctx.id.jurisdiction as DurableObjectJurisdiction | undefined;
@@ -196,38 +341,75 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         this.#maxUnitsPerSecond = options.maxUnitsPerSecond;
         this.#rateLimit = options.rateLimit;
         this.#durable = options.durability !== "memory";
-        this.#maxPendingKeys = maxPendingKeys;
-        this.#maxKeysPerBatch = maxKeysPerBatch;
+        this.#rows = this.#durable ? ctx.storage.kv : memoryRows();
+        this.#maxPendingRows = maxPendingRows;
+        this.#maxRowsPerBatch = maxRowsPerBatch;
         this.#prefix = options.storagePrefix ?? "__du_reducer:";
         if (typeof reducer === "function") {
             const merge = reducer as (a: any, b: any) => any;
             const fold = (a: any, b: any) => (a === undefined ? b : merge(a, b));
-            this.#operators = { ingest: fold, combine: merge, applyToRoot: fold };
+            this.#reducer = this.#singleRow({ ingest: fold, combine: merge, applyToRoot: fold });
+        } else if ("ingestRows" in reducer) {
+            this.#reducer = {
+                mergeRows: (rows, incoming) => incoming.forEach(([id, row]) => rows.put(id, row)),
+                ...reducer,
+            };
         } else {
-            this.#operators = reducer;
+            this.#reducer = this.#singleRow(reducer);
         }
+    }
+
+    /** A reducer with one value for each key is a reducer with one row for each key. */
+    #singleRow({
+        ingest,
+        combine,
+        applyToRoot,
+    }: ReducerOperators<Input, Delta, State>): Required<RowReducer<Input, Delta>> {
+        const { kv } = this.#ctx.storage;
+        return {
+            ingestRows: (rows, input, key) => {
+                const delta = ingest(rows.get(""), input, key);
+                if (delta !== undefined) {
+                    rows.put("", delta);
+                }
+            },
+            mergeRows: (rows, incoming, key) => {
+                for (const [id, delta] of incoming) {
+                    const waiting = rows.get(id);
+                    rows.put(id, waiting === undefined ? delta : combine(waiting, delta, key));
+                }
+            },
+            applyRowsToRoot: (incoming, key) => {
+                for (const [, delta] of incoming) {
+                    const state = applyToRoot(kv.get<Box<State>>(this.#stateKey(key))?.v, delta, key);
+                    if (state !== undefined) {
+                        kv.put<Box<State>>(this.#stateKey(key), { v: state });
+                    }
+                }
+            },
+        };
     }
 
     /** Takes all the writes of one `send()`, or none of them. Call it from `reduceIngest()`. */
     async ingest({ route, writes }: ReducerIngestMessage<Input>): Promise<WorkResult<void>> {
         return this.#budget.run(async (work) => {
             this.#load();
-            if (this.#pending.size >= this.#maxPendingKeys) {
-                work.reject("Too many keys wait for their root");
+            if (this.#numRows >= this.#maxPendingRows) {
+                work.reject("Too many rows wait for their root");
             }
             work.charge(writes.length);
             await this.#prepare(route);
-            this.#buffer(writes, (delta, { value, key }) => this.#operators.ingest(delta, value, key));
+            this.#change(writes, (rows, { value, key }) => this.#reducer.ingestRows(rows, value, key));
         });
     }
 
     /** Takes the deltas of another Durable Object of the group. Call it from `reduceMerge()`. */
     async merge({ route, deltas }: ReducerMergeMessage<Delta>): Promise<WorkResult<RefusedDelta[]>> {
         /** One delta that fails must not stop the others. */
-        const takeEach = (take: (key: string, delta: Delta) => void): RefusedDelta[] =>
-            deltas.flatMap(([key, delta]) => {
+        const takeEach = (take: (key: string, rows: ReducerRow<Delta>[]) => void): RefusedDelta[] =>
+            deltas.flatMap(([key, rows]) => {
                 try {
-                    take(key, delta);
+                    take(key, rows);
                     return [];
                 } catch (error) {
                     return [[key, String(error)]];
@@ -236,24 +418,18 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         if (route) {
             return this.#budget.run(async (work) => {
                 this.#load();
-                if (this.#pending.size >= this.#maxPendingKeys) {
-                    work.reject("Too many keys wait for their root");
+                if (this.#numRows >= this.#maxPendingRows) {
+                    work.reject("Too many rows wait for their root");
                 }
                 await this.#prepare(route);
-                return takeEach((key, delta) =>
-                    this.#buffer([{ key }], (pending) => this.#combine(key, pending, delta)),
+                return takeEach((key, incoming) =>
+                    this.#change([{ key }], (rows) => this.#reducer.mergeRows(rows, incoming, key)),
                 );
             });
         }
-        const { kv } = this.#ctx.storage;
-        const value = takeEach((key, delta) => {
-            this.#ctx.storage.transactionSync(() => {
-                const state = this.#operators.applyToRoot(kv.get<Box<State>>(this.#stateKey(key))?.v, delta, key);
-                if (state !== undefined) {
-                    kv.put<Box<State>>(this.#stateKey(key), { v: state });
-                }
-            });
-        });
+        const value = takeEach((key, incoming) =>
+            this.#ctx.storage.transactionSync(() => assertSync(this.#reducer.applyRowsToRoot(incoming, key))),
+        );
         return { ok: true, value, cost: 1 };
     }
 
@@ -272,7 +448,7 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         this.#hasAlarm = false;
         this.#load();
         await this.#flush();
-        if (this.#pending.size > 0 || this.#inflight.size > 0) {
+        if (this.#keys.size > 0) {
             await this.#ensureAlarm();
         }
     }
@@ -290,39 +466,56 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             return;
         }
 
-        // Everything up to the first `await` sees the same pending deltas. Later writes are for the next flush.
+        // A write that arrives during the flush changes the open rows, and never the sent ones.
         const now = Date.now();
-        const batches = new Map<string, { target: string; deltas: Map<string, Delta> }>();
+        const batches = new Map<
+            string,
+            { target: string; size: number; rows: number; deltas: Map<string, ReducerRow<Delta>[]> }
+        >();
         let isBatchFull = false;
-        for (const [key, delta] of this.#pending) {
+        for (const [key, sets] of this.#keys) {
             const target = route.viaMergeShard
                 ? `${route.group}-merge`
                 : `${route.group}-root-${shardForKey(key, route.numRootShards)}`;
             // A key that its target refused goes alone, so that it cannot delay the other keys.
             const keyLane = `${target}/${key}`;
             const lane = this.#failing.has(keyLane) ? keyLane : target;
-            const { maxKeys = this.#maxKeysPerBatch, retryAt = 0 } = this.#failing.get(lane) ?? {};
+            const { maxRows = this.#maxRowsPerBatch, retryAt = 0 } = this.#failing.get(lane) ?? {};
             if (retryAt > now) {
                 continue;
             }
-            const batch = batches.get(lane) ?? { target, deltas: new Map<string, Delta>() };
-            if (batch.deltas.size >= maxKeys) {
+            const batch = batches.get(lane) ?? {
+                target,
+                size: 0,
+                rows: 0,
+                deltas: new Map<string, ReducerRow<Delta>[]>(),
+            };
+            batches.set(lane, batch);
+            if (batch.rows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
                 isBatchFull = true;
                 continue;
             }
-            batch.deltas.set(key, delta);
-            batches.set(lane, batch);
+            if (!sets.sent) {
+                sets.sent = sets.open;
+                sets.open = undefined;
+            }
+            const rows: ReducerRow<Delta>[] = [];
+            for (const id of sets.sent!.rows) {
+                if (batch.rows >= maxRows || batch.size >= MAX_BATCH_BYTES) {
+                    isBatchFull = true;
+                    break;
+                }
+                const row = this.#rows.get<Box<Delta>>(this.#rowKey(key, sets.sent!, id))!.v;
+                rows.push([id, row]);
+                batch.rows++;
+                batch.size += sizeOf(row);
+            }
+            batch.deltas.set(key, rows);
         }
         // No delta goes there now, for example because the number of roots changed. Its time in the past must not start a flush.
         for (const [lane, { retryAt }] of this.#failing) {
             if (retryAt <= now && !batches.has(lane)) {
                 this.#failing.delete(lane);
-            }
-        }
-        for (const { deltas } of batches.values()) {
-            for (const [key, delta] of deltas) {
-                this.#inflight.set(key, delta);
-                this.#pending.delete(key);
             }
         }
 
@@ -336,8 +529,13 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
     }
 
-    /** Sends one batch. The deltas that no Durable Object takes go back to `#pending`. */
-    async #send(route: ReducerRoute, lane: string, target: string, batch: Map<string, Delta>): Promise<void> {
+    /** Sends one batch. The rows that no Durable Object takes stay in the sent set of their key. */
+    async #send(
+        route: ReducerRoute,
+        lane: string,
+        target: string,
+        batch: Map<string, ReducerRow<Delta>[]>,
+    ): Promise<void> {
         const { locationHint, viaMergeShard, flushIntervalMs } = route;
         const failed = (failedLane: string, error: unknown) => {
             const failures = (this.#failing.get(failedLane)?.failures ?? 0) + 1;
@@ -345,8 +543,8 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
             this.#failing.set(failedLane, {
                 failures,
                 retryAt: Date.now() + backoffMs * (0.5 + Math.random() / 2),
-                // Fewer keys in the next call, because all of them can be too large for one call.
-                maxKeys: Math.max(1, Math.floor(batch.size / 2)),
+                // Fewer rows in the next call, because all of them can be too large for one call.
+                maxRows: Math.max(1, Math.floor([...batch.values()].reduce((n, rows) => n + rows.length, 0) / 2)),
             });
             console.error({
                 message: "ShardedReducerDO: a flush failed",
@@ -383,24 +581,43 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
                 }
                 refused.forEach((error, key) => failed(`${target}/${key}`, error));
             } else {
-                const maxKeys = this.#failing.get(lane)?.maxKeys;
-                this.#failing.set(lane, { failures: 0, retryAt: Date.now() + flushIntervalMs, maxKeys });
+                const maxRows = this.#failing.get(lane)?.maxRows;
+                this.#failing.set(lane, { failures: 0, retryAt: Date.now() + flushIntervalMs, maxRows });
             }
         } catch (error) {
             failed(lane, error);
         }
         const isDelivered = new Set(delivered);
-        for (const [key, delta] of batch) {
-            this.#inflight.delete(key);
-            if (!isDelivered.has(key)) {
-                this.#pending.set(key, this.#combine(key, delta, this.#pending.get(key)));
-            }
-        }
         try {
-            this.#persist(delivered, this.#pending);
+            this.#ctx.storage.transactionSync(() => {
+                for (const key of delivered) {
+                    for (const [id] of batch.get(key)!) {
+                        this.#rows.delete(this.#rowKey(key, this.#keys.get(key)!.sent!, id));
+                    }
+                }
+            });
         } catch (error) {
-            // The deltas stay in storage, so the next instance sends them again.
+            // The rows stay in storage, so the next instance sends them again.
             console.error({ message: "ShardedReducerDO: a cleanup failed", target, error: String(error) });
+        }
+        for (const [key, rows] of batch) {
+            const sets = this.#keys.get(key)!;
+            // To the end, so that the other keys are first in the next flush.
+            this.#keys.delete(key);
+            if (isDelivered.has(key)) {
+                rows.forEach(([id]) => sets.sent!.rows.delete(id));
+                this.#numRows -= rows.length;
+                if (sets.sent!.rows.size === 0) {
+                    sets.sent = undefined;
+                }
+            }
+            if (sets.sent || sets.open) {
+                this.#keys.set(key, sets);
+            }
+            // The timer of these rows can be over, because they waited behind the sent ones.
+            if (sets.open && !sets.sent) {
+                this.#setTimer(Date.now() + flushIntervalMs);
+            }
         }
     }
 
@@ -416,46 +633,46 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         await this.#ensureAlarm();
     }
 
-    /** Adds the entries to the pending deltas, all of them or none. */
-    #buffer<E extends { key: string }>(
-        entries: E[],
-        fold: (delta: Delta | undefined, entry: E) => Delta | undefined,
-    ): void {
-        const updates = new Map<string, Delta>();
-        for (const entry of entries) {
-            const { key } = entry;
-            const delta = fold(updates.has(key) ? updates.get(key) : this.#pending.get(key), entry);
-            if (delta !== undefined) {
-                updates.set(key, delta);
-            }
-        }
-        this.#persist(updates.keys(), updates);
-        for (const [key, delta] of updates) {
-            this.#pending.set(key, delta);
-        }
-        if (updates.size > 0) {
-            this.#setTimer(Date.now() + this.#route!.flushIntervalMs);
-        }
-    }
-
-    /** Writes the deltas of these keys that no other Durable Object has: the ones in flight, and the given ones. */
-    #persist(keys: Iterable<string>, deltas: Map<string, Delta>): void {
-        if (!this.#durable) {
-            return;
-        }
-        const { kv } = this.#ctx.storage;
+    /** Lets the reducer change the open rows of the keys, in one transaction. */
+    #change<E extends { key: string }>(entries: E[], change: (rows: ReducerRows<Delta>, entry: E) => void): void {
+        const views = new Map<string, RowsView<Delta>>();
         this.#ctx.storage.transactionSync(() => {
-            for (const key of keys) {
-                const pending = deltas.get(key);
-                const inflight = this.#inflight.get(key);
-                if (pending === undefined && inflight === undefined) {
-                    kv.delete(this.#pendingKey(key));
-                } else {
-                    const v = pending === undefined ? inflight! : this.#combine(key, inflight, pending);
-                    kv.put<Box<Delta>>(this.#pendingKey(key), { v });
+            for (const entry of entries) {
+                const { key } = entry;
+                let view = views.get(key);
+                if (!view) {
+                    const set = this.#keys.get(key)?.open ?? { id: this.#nextSetId++, rows: new Set() };
+                    view = new RowsView(set, (id) => this.#rows.get<Box<Delta>>(this.#rowKey(key, set, id))?.v);
+                    views.set(key, view);
+                }
+                assertSync(change(view, entry));
+            }
+            for (const [key, { set, changes }] of views) {
+                for (const [id, row] of changes) {
+                    if (row !== undefined) {
+                        this.#rows.put<Box<Delta>>(this.#rowKey(key, set, id), { v: row });
+                    } else if (set.rows.has(id)) {
+                        this.#rows.delete(this.#rowKey(key, set, id));
+                    }
                 }
             }
         });
+        // The transaction cannot fail now, so the IDs are the same as in the storage.
+        for (const [key, { set, changes }] of views) {
+            this.#numRows -= set.rows.size;
+            changes.forEach((row, id) => (row === undefined ? set.rows.delete(id) : set.rows.add(id)));
+            this.#numRows += set.rows.size;
+            const sent = this.#keys.get(key)?.sent;
+            const open = set.rows.size > 0 ? set : undefined;
+            if (sent || open) {
+                this.#keys.set(key, { sent, open });
+            } else {
+                this.#keys.delete(key);
+            }
+            if (open) {
+                this.#setTimer(Date.now() + this.#route!.flushIntervalMs);
+            }
+        }
     }
 
     #load(): void {
@@ -464,12 +681,32 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
         const { kv } = this.#ctx.storage;
         this.#route = kv.get<ReducerRoute>(`${this.#prefix}route`);
-        const prefix = this.#pendingKey("");
-        for (const [key, { v }] of [...kv.list<Box<Delta>>({ prefix })]) {
-            this.#pending.set(key.slice(prefix.length), v);
-            // The class used `storage` before. Nothing deletes these deltas later.
+        const prefix = `${this.#prefix}p:`;
+        for (const [storageKey, box] of kv.list<Box<Delta>>({ prefix })) {
+            const [, setId, keyLength, keyAndRow] = /^(\d+):(\d+):([^]*)$/.exec(storageKey.slice(prefix.length))!;
+            const key = keyAndRow!.slice(0, Number(keyLength));
+            const id = Number(setId);
+            let { sent, open } = this.#keys.get(key) ?? {};
+            // The list is in the order of the sets, so when a key has two sets, the first one was sent.
+            if (open && open.id !== id) {
+                sent = open;
+                open = undefined;
+            }
+            open ??= { id, rows: new Set() };
+            open.rows.add(keyAndRow!.slice(key.length));
+            this.#keys.set(key, { sent, open });
+            this.#numRows++;
+            this.#nextSetId = Math.max(this.#nextSetId, id + 1);
             if (!this.#durable) {
-                kv.delete(key);
+                this.#rows.put(storageKey, box);
+            }
+        }
+        // The class used `storage` before. Nothing deletes these rows later.
+        if (!this.#durable) {
+            for (const [key, sets] of this.#keys) {
+                for (const set of [sets.sent, sets.open]) {
+                    set?.rows.forEach((id) => kv.delete(this.#rowKey(key, set, id)));
+                }
             }
         }
         this.#isLoaded = true;
@@ -501,12 +738,9 @@ export class ShardedReducerDOPeer<Input, Delta = Input, State = Delta> {
         }
     }
 
-    #combine(key: string, a: Delta | undefined, b: Delta | undefined): Delta {
-        return a === undefined ? b! : b === undefined ? a : this.#operators.combine(a, b, key);
-    }
-
-    #pendingKey(key: string): string {
-        return `${this.#prefix}p:${key}`;
+    /** The ID of the set has a fixed length, for the order of the list. The length of the key separates it from the ID of the row. */
+    #rowKey(key: string, set: RowSet, id: string): string {
+        return `${this.#prefix}p:${String(set.id).padStart(16, "0")}:${key.length}:${key}${id}`;
     }
 
     #stateKey(key: string): string {

@@ -26,6 +26,8 @@ bindings = [
 	{ name = "MemoryCounterReducerDO", class_name = "MemoryCounterReducerDO" },
 	{ name = "ApiUsageReducerDO", class_name = "ApiUsageReducerDO" },
 	{ name = "CitiesReducerDO", class_name = "CitiesReducerDO" },
+	{ name = "RowsReducerDO", class_name = "RowsReducerDO" },
+	{ name = "UploadDO", class_name = "UploadDO" },
 ]
 
 [[ratelimits]]
@@ -43,4 +45,4 @@ new_sqlite_classes = ["ElasticDO"]
 
 [[migrations]]
 tag = "v3"
-new_sqlite_classes = ["CounterReducerDO", "MemoryCounterReducerDO", "ApiUsageReducerDO", "CitiesReducerDO"]
+new_sqlite_classes = ["CounterReducerDO", "MemoryCounterReducerDO", "ApiUsageReducerDO", "CitiesReducerDO", "RowsReducerDO", "UploadDO"]

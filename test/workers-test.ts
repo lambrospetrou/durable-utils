@@ -12,9 +12,11 @@ import { WorkBudget, type WorkResult } from "../src/work-budget";
 import {
     type ReducerIngestMessage,
     type ReducerMergeMessage,
+    ShardedReducerDO,
     ShardedReducerDOPeer,
     type ShardedReducerDOTarget,
 } from "../src/do-reducer";
+import { sendLines } from "./reducer-stream";
 import { apiUsageOperators, type RequestLog, type UsageDelta, type UsageSummary } from "./reducer-api-usage";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
 
@@ -107,18 +109,18 @@ abstract class ReducerDO<Input, Delta, State>
         return this.#limiterKeys;
     }
 
-    /** The deltas in storage. */
-    storedDeltas(): [key: string, delta: unknown][] {
+    /** The rows in storage that wait for the next Durable Object, from the oldest. */
+    waitingRows(): { key: string; id: string; row: unknown }[] {
         const prefix = "__du_reducer:p:";
-        return [...this.ctx.storage.kv.list<{ v: unknown }>({ prefix })].map(([key, { v }]) => [
-            key.slice(prefix.length),
-            v,
-        ]);
+        return [...this.ctx.storage.kv.list<{ v: unknown }>({ prefix })].map(([storageKey, { v }]) => {
+            const [, length, rest] = /^\d+:(\d+):([^]*)$/.exec(storageKey.slice(prefix.length))!;
+            return { key: rest!.slice(0, Number(length)), id: rest!.slice(Number(length)), row: v };
+        });
     }
 
-    /** The keys of the deltas in storage. */
+    /** The keys of the rows in storage. */
     waitingKeys(): string[] {
-        return this.storedDeltas().map(([key]) => key);
+        return this.waitingRows().map(({ key }) => key);
     }
 
     /** The number of keys in storage. */
@@ -166,8 +168,8 @@ export class CounterReducerDO extends ReducerDO<number, number, number> {
         reducer: (a, b) => a + b,
         maxUnitsPerSecond: 1_000,
         rateLimit: this.rateLimit,
-        maxPendingKeys: 100,
-        maxKeysPerBatch: 10,
+        maxPendingRows: 100,
+        maxRowsPerBatch: 10,
     });
 }
 
@@ -223,6 +225,121 @@ export class CitiesReducerDO extends ReducerDO<string[], Set<string>, never> {
             .exec<{ name: string }>("SELECT name FROM cities WHERE name > ? ORDER BY name LIMIT ?", after, limit)
             .toArray()
             .map(({ name }) => name);
+    }
+}
+
+export type FilePart = { file: string; bytes: Uint8Array };
+export const CHUNK_BYTES = 1_000_000;
+export const PACK_SIZE = 100;
+
+/**
+ * Many rows for each key. A write is a file, which becomes rows of 1 MB, or some events. The merge shards pack the events of
+ * many rows into full rows. Each function also writes to a table of its own, and can fail after that.
+ */
+export class RowsReducerDO extends ReducerDO<FilePart | number[], Uint8Array | number[], never> {
+    #failure?: "throw" | "async";
+    protected peer = new ShardedReducerDOPeer<FilePart | number[], Uint8Array | number[], never>(
+        this.ctx,
+        this.env.RowsReducerDO,
+        {
+            reducer: {
+                ingestRows: (rows, input) => {
+                    if (Array.isArray(input)) {
+                        rows.add(input);
+                    } else {
+                        for (let i = 0; i * CHUNK_BYTES < input.bytes.length; i++) {
+                            const chunk = input.bytes.slice(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
+                            rows.put(`${input.file}/${String(i).padStart(4, "0")}`, chunk);
+                        }
+                    }
+                    return this.#log("ingestRows");
+                },
+                mergeRows: (rows, incoming) => {
+                    const events: number[] = [];
+                    for (const [id, row] of incoming) {
+                        if (Array.isArray(row)) events.push(...row);
+                        else rows.put(id, row);
+                    }
+                    for (const [id, row] of events.length > 0 ? rows.list() : []) {
+                        if (Array.isArray(row) && row.length < PACK_SIZE) {
+                            events.push(...row);
+                            rows.delete(id);
+                        }
+                    }
+                    for (let i = 0; i < events.length; i += PACK_SIZE) rows.add(events.slice(i, i + PACK_SIZE));
+                    return this.#log("mergeRows");
+                },
+                applyRowsToRoot: (incoming, key) => {
+                    for (const [id, row] of incoming) {
+                        const [bytes, events] = Array.isArray(row) ? [null, JSON.stringify(row)] : [row, null];
+                        this.#sql().exec("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", key, id, bytes, events);
+                    }
+                    return this.#log("applyRowsToRoot");
+                },
+            },
+            maxUnitsPerSecond: 1_000,
+            rateLimit: this.rateLimit,
+        },
+    );
+
+    #sql() {
+        const { sql } = this.ctx.storage;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS files (key TEXT, id TEXT, bytes BLOB, events TEXT, PRIMARY KEY (key, id)) WITHOUT ROWID",
+        );
+        sql.exec("CREATE TABLE IF NOT EXISTS log (name TEXT)");
+        return sql;
+    }
+
+    #log(name: string): any {
+        this.#sql().exec("INSERT INTO log VALUES (?)", name);
+        if (this.#failure === "throw") throw new Error("simulated reducer error");
+        if (this.#failure === "async") return Promise.reject(new Error("too late for the transaction"));
+    }
+
+    fail(failure?: "throw" | "async") {
+        this.#failure = failure;
+    }
+
+    /** The functions that ran, without the ones that failed. */
+    log(): string[] {
+        return this.#sql()
+            .exec<{ name: string }>("SELECT name FROM log")
+            .toArray()
+            .map(({ name }) => name);
+    }
+
+    /** The next chunk of a file. */
+    chunk(key: string, after: string) {
+        return this.#sql()
+            .exec<{ id: string; bytes: ArrayBuffer }>(
+                "SELECT id, bytes FROM files WHERE key = ? AND id > ? AND bytes NOT NULL ORDER BY id LIMIT 1",
+                key,
+                after,
+            )
+            .toArray()[0];
+    }
+
+    packs(key: string): number[][] {
+        return this.#sql()
+            .exec<{ events: string }>("SELECT events FROM files WHERE key = ? AND events NOT NULL", key)
+            .toArray()
+            .map(({ events }) => JSON.parse(events));
+    }
+}
+
+/** A Durable Object outside the group that reads a stream, and sends its lines to the group. */
+export class UploadDO extends DurableObject<Env> {
+    async upload(shardGroupName: string, body: ReadableStream<Uint8Array>): Promise<number> {
+        const group = new ShardedReducerDO(this.env.CounterReducerDO, {
+            shardGroupName,
+            flushIntervalMs: 20,
+            ingest: {
+                maxUnitsPerSecondPerShard: 1_000,
+                rateLimit: { binding: this.env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+            },
+        });
+        return await sendLines(group, body);
     }
 }
 

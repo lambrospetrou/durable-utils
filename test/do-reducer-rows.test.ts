@@ -1,7 +1,8 @@
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
-import { ShardedReducerDO } from "../src/do-reducer";
+import { ShardedReducerDO, type ReducerRoute } from "../src/do-reducer";
+import { type FilePart, PACK_SIZE } from "./workers-test";
 
 const KEY = "cities";
 
@@ -86,4 +87,154 @@ describe("ShardedReducerDO with a table in the root", { timeout: 30_000 }, () =>
         await inRoot("DROP TRIGGER fail");
         await until(async () => expect(await names()).toEqual(["Athens", "Berlin", "Cairo"]));
     });
+});
+
+describe("ShardedReducerDO with a `RowReducer`", { timeout: 40_000 }, () => {
+    const rowGroup = (flushIntervalMs = 20) => {
+        const name = crypto.randomUUID();
+        const stub = (shard: string) => env.RowsReducerDO.getByName(`${name}-${shard}`);
+        const route: ReducerRoute = { group: name, numRootShards: 1, flushIntervalMs, viaMergeShard: true };
+        return {
+            stub,
+            root: stub("root-0"),
+            /** Sends to an ingest shard, which sends to the merge shards. */
+            send: (shard: number, value: FilePart | number[]) =>
+                stub(`ingest-${shard}`).reduceIngest({ route, writes: [{ key: "k", value }] }),
+            route,
+        };
+    };
+    type RowGroup = ReturnType<typeof rowGroup>;
+
+    const fileOf = (size: number) => Uint8Array.from({ length: size }, (_, i) => i * 31 + (i >> 9));
+    const digest = async (bytes: Uint8Array<ArrayBuffer>) =>
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).join();
+
+    /** The number of rows and the digest of a file in the root. */
+    const readFile = async ({ root }: RowGroup, size: number) => {
+        const bytes = new Uint8Array(size);
+        let [numRows, offset, after] = [0, 0, ""];
+        for (let chunk; (chunk = await root.chunk("k", after)); numRows++) {
+            bytes.set(new Uint8Array(chunk.bytes), offset);
+            offset += chunk.bytes.byteLength;
+            after = chunk.id;
+        }
+        return { numRows, digest: await digest(bytes) };
+    };
+
+    it("should move a write of 30 MB as many rows, also after a crash", async ({ expect }) => {
+        const group = rowGroup(1_000);
+        const sender = group.stub("ingest-16");
+        const bytes = fileOf(30_000_000);
+        expect((await group.send(16, { file: "f", bytes })).ok).toBe(true);
+        expect((await sender.waitingKeys()).length).toBe(30);
+        try {
+            await sender.crash();
+        } catch {
+            // The call fails, because the Durable Object stops.
+        }
+        await runDurableObjectAlarm(group.stub("ingest-16"));
+        const expected = { numRows: 30, digest: await digest(bytes) };
+        await until(async () => expect(await readFile(group, bytes.length)).toEqual(expected), 20_000);
+        await until(async () => expect(await group.stub("ingest-16").waitingRows()).toEqual([]));
+        // One call has about 8 MB, because the limit is 32 MiB, and the rows of a call are in memory.
+        const calls = await Promise.all(Array.from({ length: 16 }, (_, i) => group.stub(`merge-${i}`).calls()));
+        expect(calls.reduce((n, { merge }) => n + merge, 0)).toBeGreaterThanOrEqual(4);
+    });
+
+    it("should let a merge shard make other rows from the rows that it gets", async ({ expect }) => {
+        const group = rowGroup();
+        await group.root.configure({ holdMerges: true });
+        const events = Array.from({ length: 3_000 }, (_, i) => i);
+        const senders = Array.from({ length: 300 }, (_, i) => i);
+        await Promise.all(senders.map((i) => group.send(16 + (i % 40), events.slice(i * 10, i * 10 + 10))));
+        await until(async () => {
+            const waiting = await Promise.all(
+                senders.slice(0, 40).map((i) => group.stub(`ingest-${16 + i}`).waitingKeys()),
+            );
+            expect(waiting.flat()).toEqual([]);
+        });
+        await group.root.configure({});
+        await until(async () => expect((await group.root.packs("k")).flat().length).toBe(events.length));
+        const packs = await group.root.packs("k");
+        expect(packs.flat().sort((a, b) => a - b)).toEqual(events);
+        expect(packs.length).toBeLessThan(senders.length / 2);
+        expect(Math.max(...packs.map((pack) => pack.length))).toBeLessThanOrEqual(PACK_SIZE);
+    });
+
+    it("should keep a row that changes while its old version is on the way", async ({ expect }) => {
+        const { stub, root, route } = rowGroup();
+        const sender = stub("ingest-0");
+        const send = (byte: number) =>
+            sender.reduceIngest({
+                route: { ...route, viaMergeShard: false },
+                writes: [{ key: "k", value: { file: "f", bytes: Uint8Array.of(byte) } }],
+            });
+        await root.configure({ holdMerges: true });
+        await send(1);
+        await until(async () => expect((await root.calls()).merge).toBe(1));
+        await send(2);
+        await send(3);
+        expect(await sender.waitingRows()).toMatchObject([{ row: Uint8Array.of(1) }, { row: Uint8Array.of(3) }]);
+        await root.configure({});
+        await until(async () => expect(await sender.waitingRows()).toEqual([]));
+        expect(new Uint8Array((await root.chunk("k", ""))!.bytes)).toEqual(Uint8Array.of(3));
+
+        // The next instance finds both versions, and sends them in the same order.
+        await root.configure({ failMerges: true });
+        await send(4);
+        await until(async () => expect((await root.calls()).merge).toBeGreaterThan(2));
+        await send(5);
+        expect(await sender.waitingRows()).toMatchObject([{ row: Uint8Array.of(4) }, { row: Uint8Array.of(5) }]);
+        try {
+            await sender.crash();
+        } catch {
+            // The call fails, because the Durable Object stops.
+        }
+        await root.configure({});
+        await runDurableObjectAlarm(stub("ingest-0"));
+        await until(async () => expect(await stub("ingest-0").waitingRows()).toEqual([]));
+        expect(new Uint8Array((await root.chunk("k", ""))!.bytes)).toEqual(Uint8Array.of(5));
+    });
+
+    it.for(["throw", "async"] as const)(
+        "should undo the writes of a function that fails (%s)",
+        async (failure, { expect }) => {
+            const { stub, root, send, route } = rowGroup();
+            const [ingest, merge] = [stub("ingest-16"), stub("merge-0")];
+            const error = failure === "throw" ? "simulated reducer error" : "must be synchronous";
+
+            await ingest.fail(failure);
+            let message = "";
+            try {
+                await send(16, [1]);
+            } catch (thrown) {
+                message = String(thrown);
+            }
+            expect(message).toContain(error);
+            expect(await ingest.log()).toEqual([]);
+            expect(await ingest.waitingRows()).toEqual([]);
+
+            await merge.fail(failure);
+            const toMerge = { route: { ...route, viaMergeShard: false }, deltas: [["k", [["a", [1]]]]] } as const;
+            expect(await merge.reduceMerge(structuredClone(toMerge) as any)).toMatchObject({
+                ok: true,
+                value: [["k", expect.stringContaining(error)]],
+            });
+            expect(await merge.log()).toEqual([]);
+            expect(await merge.waitingRows()).toEqual([]);
+
+            await root.fail(failure);
+            const toRoot = { deltas: [["k", [["a", [1]]]]] };
+            expect(await root.reduceMerge(toRoot as any)).toMatchObject({
+                value: [["k", expect.stringContaining(error)]],
+            });
+            expect(await root.log()).toEqual([]);
+            expect(await root.packs("k")).toEqual([]);
+
+            await root.fail();
+            expect(await root.reduceMerge(toRoot as any)).toMatchObject({ ok: true, value: [] });
+            expect(await root.log()).toEqual(["applyRowsToRoot"]);
+            expect(await root.packs("k")).toEqual([[1]]);
+        },
+    );
 });

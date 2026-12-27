@@ -56,7 +56,7 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await until(async () => {
             expect(await Promise.all(keys.map((key) => group.get(key)))).toEqual(keys.map((_, i) => 4 * i));
         });
-        expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
+        expect(await group.ingest.stub(0).waitingRows()).toEqual([]);
     });
 
     /** The merges that the shards got, from the first number to the one before the last number. */
@@ -98,7 +98,7 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await send("ingest-16", true, "a", 1);
         await until(async () => expect((await sender.limiterKeys()).length).toBeGreaterThan(16));
         expect(await merges(name, "merge", 0, 32)).toBe(0);
-        expect(await sender.storedDeltas()).toEqual([["a", 1]]);
+        expect(await sender.waitingRows()).toEqual([{ key: "a", id: "", row: 1 }]);
         await sender.configure({});
         await until(async () => expect(await get("a")).toBe(1));
     });
@@ -194,14 +194,20 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
                 });
             // All the merge shards that the sender can pick have a large delta that waits for the root.
             await stub("root-0").configure({ failMerges: true });
-            for (let i = 0; i < 16; i++) {
-                await send(`merge-${i}`, false, [log("big", "a".repeat(4_500_000))]);
+            const shards = Array.from({ length: 16 }, (_, i) => `merge-${i}`);
+            // The first one is on its way to the root, and the second one waits behind it.
+            for (const path of ["a", "b"]) {
+                for (const shard of shards) await send(shard, false, [log("big", path.repeat(4_500_000))]);
+                await until(
+                    async () => expect((await stub("root-0").calls()).merge).toBeGreaterThanOrEqual(16),
+                    15_000,
+                );
             }
-            await send("ingest-16", true, [log("big", "b".repeat(4_500_000)), log("good", "/a")]);
+            await send("ingest-16", true, [log("big", "c".repeat(4_500_000)), log("good", "/a")]);
             await until(async () => expect(await stub("ingest-16").waitingKeys()).toEqual(["big"]));
         });
 
-        it("should send fewer keys when all of them are too large for one call", async ({ expect }) => {
+        it("should send fewer rows when all of them are too large for one call", async ({ expect }) => {
             // The writes wait for each other in one flush. They are more than 32 MiB, which is the limit of one call.
             const group = new ShardedReducerDO(env.ApiUsageReducerDO, options({ flushIntervalMs: 4_000 }));
             const keys = Array.from({ length: 10 }, (_, i) => `key-${i}`);
@@ -236,10 +242,10 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
             await group.ingest.stub(0).crash();
         } catch {}
         expect((await group.ingest.stub(0).calls()).ingest).toBe(0);
-        expect(await group.ingest.stub(0).storedDeltas()).toEqual([["k", 2]]);
+        expect(await group.ingest.stub(0).waitingRows()).toEqual([{ key: "k", id: "", row: 2 }]);
         expect(await runDurableObjectAlarm(group.ingest.stub(0) as DurableObjectStub)).toBe(true);
         expect(await group.get("k")).toBe(2);
-        expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
+        expect(await group.ingest.stub(0).waitingRows()).toEqual([]);
         // Nothing waits, so there is no other alarm.
         expect(await group.ingest.stub(0).alarmTime()).toBeNull();
     });
@@ -256,6 +262,21 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await until(async () => expect(await fast.get("k")).toBe(3));
     });
 
+    it("should send the writes that waited behind a failed flush, with no alarm and no new write", async ({
+        expect,
+    }) => {
+        const group = new ShardedReducerDO(env.MemoryCounterReducerDO, options({ flushIntervalMs: 100 }));
+        const calls = () => group.roots.one("k", async (root) => (await root.calls()).merge);
+        await group.roots.one("k", (root) => root.configure({ failMerges: true }));
+        await group.send([{ key: "k", value: 1 }]);
+        await until(async () => expect(await calls()).toBeGreaterThan(0));
+        await group.send([{ key: "k", value: 10 }]);
+        // The timer of the second write runs while the first one waits for its next attempt.
+        await until(async () => expect(await calls()).toBeGreaterThan(2));
+        await group.roots.one("k", (root) => root.configure({}));
+        await until(async () => expect(await group.get("k")).toBe(11), 4_000);
+    });
+
     it("should count the writes that arrive during a flush one time", async ({ expect }) => {
         const group = counter();
         await group.roots.one("k", (root) => root.configure({ holdMerges: true }));
@@ -265,10 +286,10 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         });
         await group.send([{ key: "k", value: 10 }]);
         // A restart now must lose neither the delta in flight nor the new write.
-        expect(await group.ingest.stub(0).storedDeltas()).toEqual([["k", 11]]);
+        expect(await group.ingest.stub(0).waitingRows()).toMatchObject([{ row: 1 }, { row: 10 }]);
         await group.roots.one("k", (root) => root.configure({ holdMerges: false }));
         await until(async () => expect(await group.get("k")).toBe(11));
-        expect(await group.ingest.stub(0).storedDeltas()).toEqual([]);
+        expect(await group.ingest.stub(0).waitingRows()).toEqual([]);
     });
 
     it("should not delay a root when another root fails, and lose nothing", async ({ expect }) => {
@@ -292,7 +313,7 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await until(async () => expect(await group.get(broken)).toBe(3));
     });
 
-    it("should reject writes when too many keys wait", async ({ expect }) => {
+    it("should reject writes when too many rows wait", async ({ expect }) => {
         const group = counter({ ingest: { maxShards: 1 } });
         await group.roots.one("k", (root) => root.configure({ failMerges: true }));
         const writes = Array.from({ length: 100 }, (_, i) => ({ key: `k${i}`, value: 1 }));
@@ -301,7 +322,7 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
             expect(await group.send([{ key: "k", value: 1 }])).toMatchObject({
                 ok: false,
                 rejectedBy: "handler",
-                reason: "Too many keys wait for their root",
+                reason: "Too many rows wait for their root",
             });
         });
     });

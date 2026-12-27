@@ -10,6 +10,7 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 -   [SQLite Schema migrations](#sqlite-schema-migrations)
 -   [StaticShardedDO](#staticshardeddo)
 -   [ElasticShardedDO](#elasticshardeddo)
+-   [ShardedReducerDO](#shardedreducerdo)
 -   [RateLimiter](#ratelimiter)
 -   [Durable Objects Utilities](#durable-objects-utilities)
 -   [Retry Utilities](#retry-utilities)
@@ -341,6 +342,120 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 -   **An `.overloaded` error that leaves your handler counts as an overload of this shard.** The group grows, and sends the request to another shard, unless `idempotent` is `false`. `WorkBudget` does not change the errors of the handler, and an error of another Durable Object that the handler calls can have this property. When only the other object is overloaded, more shards do not help, so catch the error and throw a new one: `throw new Error("The other object is busy", { cause: error })`.
 -   **The API of version 0.3.9 still works, but it is deprecated:** `one()`, `tryOne()`, `ElasticShard`, and the types and errors of these. Import them, and the `ElasticShardedDO` that you use with them, from `durable-utils/elastic-sharded-do`. Only the `maxRpsPerShard` option has a new name, `maxUnitsPerSecondPerShard`. The two APIs work together, so you can change the callers and the Durable Objects one at a time. With TypeScript, change the type of the RPC method first, because `call()` does not accept `ElasticReply`. The changelog has the new name of each one.
 -   **To use an existing Durable Object class**, add a new RPC method that wraps the old one, and deploy it before the first caller. The other callers of the old method do not change.
+
+## ShardedReducerDO
+
+`ShardedReducerDO` reduces a very high rate of writes to one result for each key. Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the result to the root of the key. So a root gets a few calls each second, and not all the writes.
+
+It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`. The Durable Object class must use the SQLite storage backend.
+
+### Example
+
+One class has all the roles of the group, and `ShardedReducerDOPeer` does the work:
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { ShardedReducerDOPeer, type ReducerIngestMessage, type ReducerMergeMessage } from "durable-utils/do-reducer";
+
+export class CounterDO extends DurableObject<Env> {
+    #peer = new ShardedReducerDOPeer<number>(this.ctx, this.env.COUNTER_DO, {
+        reducer: (a, b) => a + b,
+        maxUnitsPerSecond: 400,
+        rateLimit: { binding: this.env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+    });
+
+    async reduceIngest(msg: ReducerIngestMessage<number>) {
+        return this.#peer.ingest(msg);
+    }
+    async reduceMerge(msg: ReducerMergeMessage<number>) {
+        return this.#peer.merge(msg);
+    }
+    async reduceGet(key: string) {
+        return this.#peer.get(key);
+    }
+    async alarm() {
+        await this.#peer.alarm();
+    }
+}
+```
+
+In your Worker, or in another Durable Object:
+
+```ts
+import { ShardedReducerDO } from "durable-utils/do-reducer";
+
+const counters = new ShardedReducerDO(env.COUNTER_DO, {
+    shardGroupName: "counters",
+    ingest: {
+        maxUnitsPerSecondPerShard: 400,
+        rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+    },
+});
+
+const result = await counters.send([{ key: "page-1", value: 1 }]);
+// Some 100 ms later:
+const views = await counters.get("page-1");
+```
+
+-   **The reducer must be pure, associative, and commutative**, because the writes arrive in any order and grouping.
+-   **A write can count two times** after a failed call or a crash. When this is not acceptable, use a reducer that can get a write two times, such as a maximum or a set.
+-   When the writes, the merged writes, and the result have different types, use an object with `ingest`, `combine`, and `applyToRoot`.
+
+### Many rows for each key
+
+One value can have at most 8 MB. When the data of a key can be larger, use a reducer that has many rows for each key. This one splits files into rows of 1 MB:
+
+```ts
+const MB = 1_000_000;
+
+#peer = new ShardedReducerDOPeer<FilePart, Uint8Array, never>(this.ctx, this.env.FILES_DO, {
+    reducer: {
+        // One write becomes many rows.
+        ingestRows: (rows, { file, bytes }) => {
+            for (let i = 0; i * MB < bytes.length; i++) {
+                rows.put(`${file}/${String(i).padStart(4, "0")}`, bytes.slice(i * MB, (i + 1) * MB));
+            }
+        },
+        // Optional: `mergeRows: (rows, incoming, key) => {}` can make other rows from the waiting rows and the new ones.
+        // The root gets the rows, and writes them to your own table.
+        applyRowsToRoot: (incoming, key) => {
+            for (const [id, bytes] of incoming) {
+                this.ctx.storage.sql.exec("INSERT OR REPLACE INTO chunks VALUES (?, ?, ?)", key, id, bytes);
+            }
+        },
+    },
+    // The other options are the same.
+});
+```
+
+`rows` has the rows of the key that wait in this Durable Object: `get()`, `put()`, `add()`, `delete()`, and `list()`. The library sends them, and deletes them when the next Durable Object has them. Read your table with your own RPC method: `files.roots.one(key, (root) => root.readChunks(key))`.
+
+-   **Each function runs in a transaction.** When it throws an error, everything that it wrote to the storage is undone, also in your own tables. An error in `ingestRows` undoes all the writes of the `send()`. The functions must be synchronous.
+-   **Use an ID that stays the same**, and replace the row in the root. Then a row that arrives two times changes nothing. Rows that `mergeRows` puts under new IDs can count two times.
+-   **The rows of a key arrive in more than one call, and in any order.** When a reader must know that all of them are there, store their number.
+
+### Writes from a stream
+
+Read the stream in your Worker, or in a Durable Object, and call `send()` many times. Then the stream is never in memory as a whole, and each batch goes to another ingest shard:
+
+```ts
+let writes: { key: string; value: number }[] = [];
+const sendBatch = async () => {
+    // No shard took a rejected batch, so it is safe to send it again.
+    while (!(await counters.send(writes)).ok) {
+        await scheduler.wait(100);
+    }
+    writes = [];
+};
+for await (const line of readLines(request.body)) {
+    const [key, count] = line.split(" ");
+    writes.push({ key, value: Number(count) });
+    if (writes.length === 100) await sendBatch();
+}
+if (writes.length > 0) await sendBatch();
+```
+
+[test/reducer-stream.ts](./test/reducer-stream.ts) has the full example, with `readLines()`. The loop waits for each batch, so a busy group slows the sender of the stream down. The stream is not one transaction: when it breaks, the batches before stay.
 
 ## RateLimiter
 
