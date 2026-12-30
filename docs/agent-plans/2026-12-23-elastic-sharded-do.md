@@ -344,18 +344,21 @@ The table has the values for requests of 1 unit:
 
 Tests with a deployed Worker in one location (IAD) show how the binding works:
 
--   `limit()` answers from a local copy of the count on the machine, and updates this copy in the background. The update
-    takes about 2 ms at a low load.
+-   `limit()` answers from a local copy of the count on the machine, and updates this copy in the background.
 -   The isolates of one machine share the copy. An isolate asked about a used-up key for the first time, after another
     isolate of its machine used the key. The binding refused 56 of these 63 calls.
 -   The first call of a machine for a key can pass, because the machine has no count yet: 90 of 128 calls for a used-up
     key.
+-   **Machines share their counts too slowly for a key of one second.** In a test with callers on more machines (section 9,
+    "The count in the Durable Object"), the counts needed some seconds to become equal. So each machine counts almost
+    alone.
 
 So a shard can get more requests than the target rate:
 
--   **About one more for each machine in each second.** With more machines than `maxUnitsPerSecondPerShard` in one
-    location, the shards reject more requests, and a request needs more sends. In a full group, most of the requests
-    then reach a shard before they are rejected (section 8).
+-   **Up to the target rate for each machine in each second**, and at least one request, because the first call of a
+    machine can pass. With more machines, the shards reject more requests, and a request needs more sends. In a full
+    group, most of the requests then reach a shard before they are rejected. The model of section 8 shares the counts in
+    2 ms, so its results are too good for callers on many machines.
 -   **The cost of the requests that still run**, above 1 unit, because the caller learns it from the reply.
 -   **The target rate for each location**, because locations do not share counts.
 
@@ -387,7 +390,23 @@ requests only. For example, with a shard limit of 400 and two locations with sim
 the shard at about 400. The best value depends on the locations of the traffic. The JSDoc of both options and the README
 must say this.
 
-`WorkBudget` keeps one counter in memory. After a restart, the counter starts at 0.
+`WorkBudget` keeps one counter in memory. After a restart, the counter starts at 0. So the shard can use up to
+`maxUnitsPerSecond` more units in that second, and it forgets the units that it carried over.
+
+**The optional `rateLimit` option also counts the units with a rate limiting binding.** The key is
+`work-budget/<key>/<second>`, with a `key` that is unique for the Durable Object. The prefix keeps it apart from the keys
+of the callers.
+
+-   The count in memory comes first. A request that it rejects does not ask the binding.
+-   **Each other request asks the binding for 1 unit, and waits for the answer** before `run()` calls the handler. When
+    the binding refuses it, the count in memory becomes full for this second, and the next requests do not ask.
+-   `charge()` adds the increase of the cost, and the handler does not wait for it. The binding
+    [compares the count before the call](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) with
+    its limit. So it also counts an increase that is more than what is left, and the second is then full.
+-   The binding does not know the units that the shard carries into the next seconds, because each second has its own key.
+    A restart still loses them.
+-   The option is for a Durable Object that restarts often. Without it, a restart gives at most `maxUnitsPerSecond` more
+    units one time, and the end of each second can already do this.
 
 #### 4.2.6 The cost of a request
 
@@ -526,8 +545,8 @@ export class RateLimiter {
 
 #### 4.3.1 How many machines run a Worker in one location?
 
-The binding lets about one more request pass for each machine. Section 9 has at most 69 isolates in one location. TODO:
-measure with the traffic of an application.
+Each machine counts almost alone, so the binding can let the target rate pass for each machine. Section 9 has
+at most 69 isolates in one location. TODO: measure with the traffic of an application.
 
 ## 5. Alternative options
 
@@ -537,10 +556,11 @@ measure with the traffic of an application.
 | Work without the binding, from rejections only                            | Each isolate must learn the width from failed sends. The Durable Object must also estimate the demand of the group, and the caller must send its width with each request.                                                                                                    |
 | Each isolate keeps a width, and halves it after 30 s of low load          | Two hot shards by accident double the width for 30 s, so a burst used two times more shards in the simulation (section 8).                                                                                                                                                   |
 | No memory in the isolate: each request starts at `minShards`              | Each request asks the binding about 9 times for 128 shards. With many machines, the first shards get one more request from each of them (section 8).                                                                                                                         |
+| The shard sends its units to the binding in the background, every 10 ms   | It has the largest throughput, but it needs two times more code, a timer, and a special case for the first second of an instance. A question for each request uses about 1% of the time at 400 requests/s (section 9).                                                       |
 | Pick from all the indexes after a growth                                  | The lower half is hot, so requests double the width by accident. The group used two to four times more shards, and failed requests below its capacity (section 8).                                                                                                           |
 | A longer key than one second                                              | A shard that used its budget early does nothing until the key changes. With a full group and 5 s, a third of the capacity stayed in use on the platform.                                                                                                                     |
 | A low `limit`, and more than one binding key for each shard               | Each key fills separately, so some keys are full before the budget is used. The first call of a machine can pass for each key. On the platform, 5 keys gave 37% more sends to a full group.                                                                                  |
-| Only the binding, with no limit in the shard                              | The binding counts one location only, and each machine can pass one more request. It cannot protect a shard.                                                                                                                                                                 |
+| Only the binding, with no limit in the shard                              | The binding counts one location only, and each machine counts almost alone. It cannot protect a shard.                                                                                                                                                                       |
 | The Durable Object throws an error for a rejection                        | The runtime keeps the properties of an error only with a compatibility date from 2026-04-21, or with a flag.                                                                                                                                                                 |
 | Set `maxAttempts` to 1 for a request that is not idempotent               | Rejections then never make the group grow, although a rejected request is safe to send again.                                                                                                                                                                                |
 | A second send at the same width before a rejection doubles it             | A bad request that all shards reject makes the group grow less, and the group uses fewer shards. But with 1% of the requests at 1,000 units, 1% to 3% of the requests failed in the simulation, and none without this rule. Each request also needed 2.0 sends, and not 1.4. |
@@ -565,8 +585,8 @@ width cannot keep that promise.
 
 **What happens when the group is at `maxShards`, and still overloaded?** `call()` returns a rejection for each request
 that finds no shard, and the application can answer 429 or 503. It throws the error when the runtime threw an
-`.overloaded` error for one of the sends. Most of these requests reach no shard, when the location
-has fewer machines than `maxUnitsPerSecondPerShard`.
+`.overloaded` error for one of the sends. Most of these requests reach no shard, when the callers
+run on few machines (section 4.2.4).
 
 **What happens when the shards are slower than the target rate?** They reject, or the runtime throws `.overloaded`. Each
 rejection doubles the width of the request, so the group uses more shards. With shards at half of the target rate, no
@@ -740,6 +760,58 @@ next request.
 
 **The shard limit.** With a shard limit of two times the target rate, the same bursts at a target rate of 50 needed 1.01
 sends for each request, and 1.09 with no memory between requests. No request failed.
+
+**The count in the Durable Object.** On 2026-12-29, callers in IAD and LHR sent 400 requests/s from each location to one
+Durable Object in IAD or EWR, through `RateLimiter`. The limit of the callers and of `WorkBudget` was 200 requests/s. Each
+row has 33 s of requests from 3 runs: 26,400 requests, and a capacity of 6,600. "Restarts" are one `ctx.abort()` in each
+second, at different times of the second. "Callers" are the caller Durable Objects in each location, which start one
+Worker invocation for each request.
+
+| `WorkBudget`       | Callers | Restarts | Rejected by the callers | Rejected by the Durable Object | Accepted | Above the limit for each restart: mean (largest) |
+| ------------------ | ------- | -------- | ----------------------- | ------------------------------ | -------- | ------------------------------------------------ |
+| Memory             | 8       | No       | 0                       | 19,757                         | 6,600    |                                                  |
+| Memory and binding | 8       | No       | 1,529                   | 18,242                         | 6,600    |                                                  |
+| Memory             | 1       | No       | 13,134                  | 6,666                          | 6,600    |                                                  |
+| Memory and binding | 1       | No       | 13,134                  | 6,666                          | 6,600    |                                                  |
+| Memory             | 8       | Yes      | 1,034                   | 14,536                         | 10,774   | 139 (200)                                        |
+| Memory and binding | 8       | Yes      | 1,529                   | 18,179                         | 6,627    | 0.9 (1)                                          |
+| Memory             | 1       | Yes      | 13,134                  | 5,037                          | 8,200    | 53 (179)                                         |
+| Memory and binding | 1       | Yes      | 13,134                  | 6,635                          | 6,619    | 0.6 (1)                                          |
+
+-   **Without a restart, the binding in the Durable Object changes nothing.** It refused 0 of 14,480 questions.
+-   **With a restart, the binding keeps the limit.** This was also true when a deployment restarted the Durable Object: with
+    a limit of 100, the mean above the limit was 1.0 in 24 restarts with the binding, and 39 in 35 restarts without it.
+    No test moved a Durable Object to another machine. There, the binding probably does not know the count in time.
+-   **The callers of one location did not share their counts in one second.** 8 caller Durable Objects with 50 requests/s
+    each passed 400 requests/s at a limit of 200, in both locations. With one key for 20 s, they passed 608 and 808
+    requests before the key was used up.
+
+**Units in the background.** The same test, with 8 callers in each location, compared the library with a prototype that
+sends the units in the background. The library asks for each request. "Questions" are for one run of 12 s without a
+restart, with 2,400 requests that the Durable Object accepts.
+
+| The Durable Object asks the binding | Questions | Above the limit for each restart: mean (largest) | Restarts |
+| ----------------------------------- | --------- | ------------------------------------------------ | -------- |
+| Never                               | 0         | 126 to 144 (200)                                 | 90       |
+| For each request, and waits         | 2,425     | 0.9 (1)                                          | 30       |
+| In the background, no timer         | 2,435     | 0.9 (1)                                          | 30       |
+| In the background, 0 ms             | 1,952     | 1.1 (5)                                          | 30       |
+| In the background, 10 ms            | 455       | 2.3 (10)                                         | 60       |
+| In the background, 50 ms            | 261       | 6.6 (34)                                         | 30       |
+
+All of them accepted exactly the limit without a restart.
+
+**The largest throughput of one Durable Object.** 8 Durable Objects in the same location sent 256 requests at the same
+time, to a handler that does nothing, with a limit that they did not reach. The values are the median of 3 runs of 3 s.
+
+| The Durable Object asks the binding | IAD              | LHR              | Time of one `run()` |
+| ----------------------------------- | ---------------- | ---------------- | ------------------- |
+| Never                               | 3,840 requests/s | 3,499 requests/s | 1 to 2 µs           |
+| For each request, and waits         | 2,987 requests/s | 3,157 requests/s | 19 to 34 µs         |
+| In the background, 10 ms            | 4,024 requests/s | 3,755 requests/s | 1 to 2 µs           |
+
+The runs of one row differ by up to 25%, so the first and the last row are equal. At 400 requests/s, a question for each
+request uses about 1% of the time of the Durable Object.
 
 **The jurisdiction.** With `jurisdiction` set to `"eu"`, `ctx.id.jurisdiction` in the shard was `"eu"`.
 

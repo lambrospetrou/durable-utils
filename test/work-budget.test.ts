@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { WorkBudget } from "../src/work-budget";
 
@@ -205,5 +206,111 @@ describe("WorkBudget", () => {
             await expect(failed).rejects.toBe(error);
         }
         expect(overloaded).toMatchObject({ overloaded: true, retryable: true });
+    });
+
+    describe("with a rate limiting binding", () => {
+        const LIMIT = 1_000;
+
+        /** A binding that counts exactly, and that keeps its counts when a budget is created again. */
+        function makeBinding() {
+            const counts = new Map<string, number>();
+            const limit = vi.fn(async ({ key, delta = 1 }: { key: string; delta?: number }) => {
+                const count = counts.get(key) ?? 0;
+                if (count >= LIMIT) return { success: false };
+                counts.set(key, count + delta);
+                return { success: true };
+            });
+            return { limit };
+        }
+
+        function makeBudget(binding: unknown, platform = makePlatform(), key = "do-1") {
+            return new WorkBudget({
+                maxUnitsPerSecond: 10,
+                rateLimit: { binding: binding as RateLimit, limit: LIMIT, key },
+                platform,
+            });
+        }
+
+        it("should reject an invalid rateLimit", () => {
+            expect(() => makeBudget(makeBinding(), makePlatform(), "")).toThrowError("Invalid rateLimit.key");
+            expect(() => makeBudget({})).toThrowError("Invalid rateLimit.binding");
+        });
+
+        it("should keep the count of the second after a restart, and ask no more after a refusal", async () => {
+            const binding = makeBinding();
+            const platform = makePlatform();
+            const first = makeBudget(binding, platform);
+            for (let i = 0; i < 7; i++) expect((await first.run(() => 0)).ok).toBe(true);
+
+            const second = makeBudget(binding, platform);
+            const results = [];
+            for (let i = 0; i < 8; i++) results.push((await second.run(() => 0)).ok);
+            expect(results).toEqual([true, true, true, false, false, false, false, false]);
+            expect(binding.limit).toHaveBeenCalledTimes(11);
+            expect(await second.run(() => 0)).toEqual({ ok: false, rejectedBy: "budget", cost: 0 });
+
+            platform.ms += 1_000;
+            expect((await second.run(() => 0)).ok).toBe(true);
+        });
+
+        it("should use its own key, which has the second", async () => {
+            const binding = makeBinding();
+            await makeBudget(binding).run(() => 0);
+            expect(binding.limit).toHaveBeenCalledWith({ key: `work-budget/do-1/${T0 / 1_000}`, delta: 100 });
+        });
+
+        it("should not run the handler, and not ask the binding, when the count in memory is used up", async () => {
+            const binding = makeBinding();
+            const handler = vi.fn();
+            const budget = makeBudget(binding);
+            const replies = await Promise.all(Array.from({ length: 15 }, () => budget.run(handler)));
+            expect(replies.filter((r) => r.ok)).toHaveLength(10);
+            expect(handler).toHaveBeenCalledTimes(10);
+            expect(binding.limit).toHaveBeenCalledTimes(10);
+        });
+
+        it("should count the charged units in the binding, without the 1 unit of the request", async () => {
+            const binding = makeBinding();
+            const platform = makePlatform();
+            await makeBudget(binding, platform).run((work) => {
+                work.charge(1);
+                work.charge(4);
+                work.charge(3);
+            });
+            expect(binding.limit.mock.calls.map(([o]) => o.delta)).toEqual([100, 400, 300]);
+            const restarted = makeBudget(binding, platform);
+            const results = [];
+            for (let i = 0; i < 3; i++) results.push((await restarted.run(() => 0)).ok);
+            expect(results).toEqual([true, true, false]);
+        });
+
+        // The local binding starts all its counts again every 10 s of the real clock. When this happens inside the test, the
+        // second try has a new key and the full 10 s.
+        it(
+            "should count a charge that is larger than the units that are left, with the real binding",
+            { retry: 1 },
+            async () => {
+                const platform = makePlatform();
+                const key = crypto.randomUUID();
+                const makeRealBudget = () =>
+                    new WorkBudget({
+                        maxUnitsPerSecond: 10,
+                        rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000, key },
+                        platform,
+                    });
+                const budget = makeRealBudget();
+                for (const units of [6, 500]) {
+                    expect(await budget.run((work) => work.charge(units))).toMatchObject({ ok: true, cost: units });
+                }
+                expect(await makeRealBudget().run(() => 0)).toEqual({ ok: false, rejectedBy: "budget", cost: 0 });
+            },
+        );
+
+        it("should use only the count in memory when the binding fails", async () => {
+            const budget = makeBudget({ limit: () => Promise.reject(new Error("broken")) });
+            const results = [];
+            for (let i = 0; i < 12; i++) results.push((await budget.run((work) => work.charge(1))).ok);
+            expect(results.filter(Boolean)).toHaveLength(10);
+        });
     });
 });

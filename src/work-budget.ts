@@ -1,5 +1,5 @@
 import { defaultPlatform, type Platform } from "./platform.js";
-import { assertPositiveInteger, currentSecond } from "./unit-counter.js";
+import { assertPositiveInteger, currentSecond, type RateLimitBindingOptions, UnitCounter } from "./unit-counter.js";
 
 /**
  * The result of a request to a Durable Object that uses `WorkBudget`. The Durable Object returns it from its RPC method,
@@ -85,6 +85,24 @@ export interface WorkBudgetOptions {
     maxUnitsPerSecond: number;
 
     /**
+     * A rate limiting binding that also counts the units of this Durable Object. It is optional. Without it, the count is
+     * only in memory, and a restart sets it to 0. With it, a Durable Object that restarts still finds the units that it
+     * used in this second. This works after a deployment, but probably not when the Durable Object moves to another machine,
+     * because machines share their counts too slowly. So the count in memory stays the main limit.
+     *
+     * Most Durable Objects do not need it, because a restart gives at most `maxUnitsPerSecond` more units, one time. Use it
+     * when the Durable Object restarts often. Each request that finds units left in memory then waits for the binding.
+     *
+     * The binding can be the one that the callers use, because the keys here have a prefix of their own.
+     *
+     * The binding does not know the units above the limit that this Durable Object carries into the next seconds.
+     */
+    rateLimit?: RateLimitBindingOptions & {
+        /** A key that is unique for this Durable Object, such as `ctx.id.toString()`. */
+        key: string;
+    };
+
+    /**
      * The source of time. Defaults to `defaultPlatform`.
      */
     platform?: Pick<Platform, "now">;
@@ -92,19 +110,30 @@ export interface WorkBudgetOptions {
 
 /**
  * Protects one Durable Object from too much work. Use it with `ElasticShardedDO` or `RateLimiter` in the caller.
- * Create one instance for each Durable Object instance. It keeps one counter in memory, and it uses no storage.
+ * Create one instance for each Durable Object instance. It keeps one counter in memory, and it uses no storage. With the
+ * `rateLimit` option, it also counts with a rate limiting binding, which a restart does not change.
  */
 export class WorkBudget {
     #maxUnits: number;
     #platform: Pick<Platform, "now">;
+    #counter: UnitCounter | undefined;
+    #target = "";
     #second = 0;
     /** The units of the current second, and the units above the limit that the seconds before it left. */
     #used = 0;
 
-    constructor({ maxUnitsPerSecond, platform = defaultPlatform }: WorkBudgetOptions) {
+    constructor({ maxUnitsPerSecond, rateLimit, platform = defaultPlatform }: WorkBudgetOptions) {
         assertPositiveInteger("maxUnitsPerSecond", maxUnitsPerSecond);
         this.#maxUnits = maxUnitsPerSecond;
         this.#platform = platform;
+        if (rateLimit) {
+            if (typeof rateLimit.key !== "string" || !rateLimit.key) {
+                throw new Error("Invalid rateLimit.key, must be a string that is not empty");
+            }
+            this.#counter = new UnitCounter(rateLimit, maxUnitsPerSecond, "maxUnitsPerSecond", platform);
+            // The callers can use the ID of this Durable Object as their key, so the prefix keeps the counts apart.
+            this.#target = `work-budget/${rateLimit.key}`;
+        }
     }
 
     /**
@@ -116,8 +145,8 @@ export class WorkBudget {
      * group then grows, and sends the request to another shard, unless `idempotent` is `false`. An error of another Durable
      * Object that your handler calls can also have this property. When its overload is not an overload of this Durable
      * Object, throw a new error: `throw new Error("The other object is busy", { cause: error })`.
-     * @param handler The work of the request. It starts before `run()` yields. It can call `work.charge()` when the request
-     * costs more than 1 unit, and `work.reject()` to reject the request.
+     * @param handler The work of the request. Without `rateLimit`, it starts before `run()` yields. It can call
+     * `work.charge()` when the request costs more than 1 unit, and `work.reject()` to reject the request.
      * @returns The result to return to the caller, unchanged.
      */
     async run<R>(handler: (work: WorkContext) => R | Promise<R>): Promise<WorkResult<R>> {
@@ -126,6 +155,16 @@ export class WorkBudget {
             return { ok: false, rejectedBy: "budget", cost: 0 };
         }
         this.#used++;
+        if (this.#counter) {
+            const second = this.#second;
+            if (!(await this.#counter.add(this.#target, 1))) {
+                // An earlier instance used the units of this second, so the next requests do not need to ask.
+                if (this.#second === second) {
+                    this.#used = Math.max(this.#used, this.#maxUnits);
+                }
+                return { ok: false, rejectedBy: "budget", cost: 0 };
+            }
+        }
         let charged = 0;
         let cost = 1;
         let rejection: Error | undefined;
@@ -141,6 +180,10 @@ export class WorkBudget {
                 // The 1 unit from the start of the request is a part of the cost.
                 const newCost = Math.max(1, charged);
                 this.#used += newCost - cost;
+                if (newCost > cost) {
+                    // `add()` never throws, and the handler does not wait for it.
+                    void this.#counter?.add(this.#target, newCost - cost);
+                }
                 cost = newCost;
             },
             reject: (text) => {
