@@ -404,7 +404,7 @@ export interface ShardedReducerDOOptions {
     numRootShards?: number;
 
     /**
-     * The time that an ingest shard collects writes, before it sends the rows of each key. Defaults to 100.
+     * The time that an ingest shard collects writes, before it sends the rows of each key. Defaults to 50.
      * A larger value costs fewer requests, and the reads are more behind. You can change it at any time.
      */
     flushIntervalMs?: number;
@@ -431,7 +431,7 @@ export class ShardedReducerDO<
     #route: Omit<ReducerRoute, "viaMergeShard">;
 
     constructor(namespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
-        const { numRootShards = 1, flushIntervalMs = 100, locationHint, ingest } = options;
+        const { numRootShards = 1, flushIntervalMs = 50, locationHint, ingest } = options;
         assertPositiveInteger("numRootShards", numRootShards);
         assertPositiveInteger("flushIntervalMs", flushIntervalMs);
         const group = options.shardGroupName.trim();

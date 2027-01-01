@@ -345,7 +345,7 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 
 ## ShardedReducerDO
 
-`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by about 100 to 200 ms.
+`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by one or two times `flushIntervalMs`, which is 50 ms by default, and the time of the calls.
 
 Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. So a root gets at most some hundred calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
 
@@ -416,7 +416,7 @@ const orders = new ShardedReducerDO(env.ORDERS_DO, {
 });
 
 const result = await orders.send([{ key: "shop-1", value: { orderId: "o-7", status: "paid" } }]);
-// Some 100 ms later:
+// A moment later:
 const all = await orders.get("shop-1");
 const one = await orders.roots.one("shop-1", async (root) => await root.order("shop-1", "o-7"));
 ```
