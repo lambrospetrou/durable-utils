@@ -16,12 +16,17 @@ export type { ReducerRow, ReducerRows, RefusedKey };
  * So a read of the full result is one call.
  *
  * ```text
- * send() ──> ingest-0..W   ElasticShardedDO: any shard takes any write, and W follows the traffic
- *             │ timer        the rows of each key, after the reducer merged the writes into them
- *             ├──> merge-0..M   ElasticShardedDO: only for the ingest shards from 16, so that a root has few senders
+ * send() ──> ingest-0..W     ElasticShardedDO: any shard takes any write, and W follows the traffic
+ *             │ timer          the rows of each key, after the reducer merged the writes into them
+ *             │  ├──> merge2-0..X   only for a large group: each shard merges the rows of some ingest shards
+ *             │  ↓      ↓
+ *             ├──> merge1-0..M   a fixed number of shards, so that a root has few senders
  *             ↓      ↓
- *            root-0..R-1   StaticShardedDO: hash(key) % R, has the result <── get()
+ *            root-0..R-1     StaticShardedDO: hash(key) % R, has the result <── get()
  * ```
+ *
+ * The number of an ingest shard gives it its merge shard. When that one is full, fails, or does not answer, the rows go to
+ * another shard of the same layer. `reducerLayers()` has the sizes.
  *
  * An ingest shard only has rows that are on their way to a root. So the number of ingest shards can change at any time, and a
  * shard that gets no new writes sends the rest of its rows on its own timer.
@@ -31,14 +36,15 @@ export type { ReducerRow, ReducerRows, RefusedKey };
  *   union, when this is not acceptable.
  * - A key that its root cannot take, for example because a row is more than the 8 MB limit of the storage, waits and tries
  *   again until the root takes it. It does not delay the other keys, until `maxPendingRows` rows wait.
- * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop up to 16 ingest shards, and 2 above.
+ * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop for a small group, and at most 3.
  */
 
-/** The ingest shards below this number send to the roots. */
-const DIRECT_SHARDS = 16;
-/** Each ingest shard makes few calls, so it is slow to find out how wide the merge group must be. Thus the group starts with some shards. */
-const MIN_MERGE_SHARDS = 16;
-const MAX_MERGE_SHARDS = 256;
+/** A call to a merge shard that is longer than this time goes to another merge shard. */
+const MERGE_CALL_TIMEOUT_MS = 2_000;
+/** The merge shards that one call tries. */
+const MERGE_ATTEMPTS = 3;
+/** A sender that left its merge shard tries it again after this time. */
+const AWAY_MS = 10_000;
 /** The rows that `rows().list()` has in memory. Each one can have 8 MB. */
 const ROWS_PER_READ = 4;
 /** The ID of the row of a reducer from `oneValue()`. */
@@ -50,8 +56,66 @@ export interface ReducerRoute {
     numRootShards: number;
     flushIntervalMs: number;
     locationHint?: DurableObjectLocationHint;
-    /** The rows go to a merge shard, and not to the roots. */
-    viaMergeShard: boolean;
+    /** The number of shards of merge layer 1. */
+    finalMergeShards: number;
+    /** The merge shard that gets the rows of this Durable Object. Without it, the rows go to the roots. */
+    next?: ReducerNextShard;
+}
+
+export interface ReducerNextShard {
+    /** Layer 1 sends to the roots, and layer 2 sends to layer 1. */
+    layer: 1 | 2;
+    shard: number;
+    /** The first shards of the layer, which can take the rows when `shard` does not. */
+    numShards: number;
+}
+
+/**
+ * The sizes of the layers of a group. One Durable Object takes `maxUnitsPerSecond` calls in a second, and each sender makes
+ * one call in each flush interval. So one Durable Object can have `fanIn` senders.
+ *
+ * - A root has `directShards` ingest shards and `finalMergeShards` merge shards as its senders. They use half of its calls,
+ *   and the other half is for the reads and the retries.
+ * - A shard of merge layer 1 has ingest shards and shards of merge layer 2 as its senders, with one half of `fanIn` for each.
+ * - A shard of merge layer 2 has `fanIn` ingest shards as its senders.
+ */
+export function reducerLayers(maxUnitsPerSecond: number, flushIntervalMs: number) {
+    const fanIn = Math.floor((maxUnitsPerSecond * flushIntervalMs) / 1_000);
+    const rootSenders = Math.floor(fanIn / 2);
+    const directShards = Math.max(1, Math.floor(rootSenders / 4));
+    const finalMergeShards = rootSenders - directShards;
+    const nearShards = Math.floor((finalMergeShards * fanIn) / 2);
+    const extraMergeShards = finalMergeShards * fanIn - nearShards;
+    return {
+        /** The senders that one Durable Object can have. */
+        fanIn,
+        /** The ingest shards that send to the roots. */
+        directShards,
+        /** The shards of merge layer 1. */
+        finalMergeShards,
+        /** The ingest shards that send to merge layer 1. */
+        nearShards,
+        /** The largest number of shards of merge layer 2. */
+        extraMergeShards,
+        /** The largest number of ingest shards. */
+        maxIngestShards: directShards + nearShards + extraMergeShards * fanIn,
+    };
+}
+
+/** Rejects when the call has no result after the time. The call can still do its work later. */
+async function withTimeout<T>(call: PromiseLike<T>, ms: number): Promise<T> {
+    const result = Promise.resolve(call);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`No answer after ${ms} ms`)), ms);
+    });
+    try {
+        return await Promise.race([result, timeout]);
+    } finally {
+        clearTimeout(timer);
+        // An error after the timeout has no other reader.
+        result.catch(() => {});
+    }
 }
 
 export interface ReducerWrite<Input> {
@@ -168,7 +232,7 @@ export interface ShardedReducerDOPeerOptions<Input, Row = Input, RootRow = Row> 
      */
     maxUnitsPerSecond: number;
 
-    /** The same binding that the callers use in `ingest.rateLimit`, for the calls to the merge shards. */
+    /** The same binding that the callers use in `ingest.rateLimit`. The peer checks the option, and does not use the binding. */
     rateLimit: ElasticShardedDOOptions["rateLimit"];
 
     /**
@@ -215,6 +279,8 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
     #buffer: RowBuffer<Row>;
     /** It is always there while rows wait. */
     #route?: ReducerRoute;
+    /** The merge shard that took the rows when the shard of the route did not. */
+    #away?: { shard: number; until: number };
 
     constructor(
         ctx: DurableObjectState,
@@ -224,7 +290,6 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
         const { maxUnitsPerSecond, maxPendingRows = 10_000, maxRowsPerBatch = 500 } = options;
         assertPositiveInteger("maxPendingRows", maxPendingRows);
         assertPositiveInteger("maxRowsPerBatch", maxRowsPerBatch);
-        // Checks the options, which the first call to a merge shard needs. A small group makes no such call.
         new UnitCounter(options.rateLimit, maxUnitsPerSecond, "maxUnitsPerSecond", defaultPlatform);
         this.#storage = ctx.storage;
         // The other Durable Objects of the group are in the jurisdiction of this one.
@@ -242,8 +307,8 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
             maxRowsPerBatch,
             flushIntervalMs: () => this.#route!.flushIntervalMs,
             targetOf: (key) => {
-                const { group, viaMergeShard, numRootShards } = this.#route!;
-                return viaMergeShard ? `${group}-merge` : `${group}-root-${shardForKey(key, numRootShards)}`;
+                const { group, next, numRootShards } = this.#route!;
+                return next ? `${group}-merge${next.layer}` : `${group}-root-${shardForKey(key, numRootShards)}`;
             },
             send: (target, keys) => this.#send(target, keys),
         });
@@ -281,7 +346,8 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
                 );
             });
         }
-        return { ok: true, value: takeEach((key, incoming) => this.#applyToRoot(key, incoming)), cost: 1 };
+        // A root has few senders. The budget is for a group whose callers use different options.
+        return this.#budget.run(async () => takeEach((key, incoming) => this.#applyToRoot(key, incoming)));
     }
 
     /** Returns the value of a key of `oneValue()`, on its root. Call it from `reduceGet()`. */
@@ -354,26 +420,55 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
         await this.#buffer.ensureAlarm();
     }
 
-    /** Sends the rows to a merge shard, or to a root. */
+    /** Sends the rows to a root, or to a merge shard. */
     async #send(target: string, keys: ReducerMergeMessage<Row>["keys"]): Promise<WorkResult<RefusedKey[]>> {
-        const { locationHint, viaMergeShard } = this.#route!;
-        const merge = (stub: unknown, route?: ReducerRoute) =>
-            (stub as ShardedReducerDOTarget<Input, Row, unknown>).reduceMerge({ route, keys });
-        if (!viaMergeShard) {
-            return await merge(stubByName(this.#namespace, target, { locationHint }));
+        const { locationHint, next, finalMergeShards } = this.#route!;
+        const merge = (name: string, route?: ReducerRoute) =>
+            (
+                stubByName(this.#namespace, name, { locationHint }) as unknown as ShardedReducerDOTarget<
+                    Input,
+                    Row,
+                    unknown
+                >
+            ).reduceMerge({ route, keys });
+        if (!next) {
+            return await merge(target);
         }
-        const route = { ...this.#route!, viaMergeShard: false };
-        return await new ElasticShardedDO(this.#namespace, {
-            shardGroupName: target,
-            minShards: MIN_MERGE_SHARDS,
-            maxShards: MAX_MERGE_SHARDS,
-            maxAttempts: 2,
-            idempotent: false,
-            // The merge shards have the same class, so they have the same limit.
-            maxUnitsPerSecondPerShard: this.#options.maxUnitsPerSecond,
-            rateLimit: this.#options.rateLimit,
-            shardGetOptionsFn: () => ({ locationHint }),
-        }).call((stub) => merge(stub, route));
+        const toRoots: ReducerRoute = { ...this.#route!, next: undefined };
+        const routeOf = (shard: number): ReducerRoute =>
+            next.layer === 1
+                ? toRoots
+                : { ...toRoots, next: { layer: 1, shard: shard % finalMergeShards, numShards: finalMergeShards } };
+        const away = this.#away && Date.now() < this.#away.until && this.#away.shard < next.numShards && this.#away;
+        let shard = away ? away.shard : next.shard;
+        const tried: number[] = [];
+        while (true) {
+            tried.push(shard);
+            let last: () => WorkResult<RefusedKey[]>;
+            try {
+                const result = await withTimeout(merge(`${target}-${shard}`, routeOf(shard)), MERGE_CALL_TIMEOUT_MS);
+                if (result.ok) {
+                    if (shard === next.shard) {
+                        this.#away = undefined;
+                    } else if (!away || away.shard !== shard) {
+                        this.#away = { shard, until: Date.now() + AWAY_MS };
+                    }
+                    return result;
+                }
+                last = () => result;
+            } catch (error) {
+                last = () => {
+                    throw error;
+                };
+            }
+            // Each shard of the layer does the same work, so another one can take the rows.
+            if (tried.length >= Math.min(MERGE_ATTEMPTS, next.numShards)) {
+                return last();
+            }
+            do {
+                shard = Math.floor(Math.random() * next.numShards);
+            } while (tried.includes(shard));
+        }
     }
 
     #loadRoute(): void {
@@ -392,6 +487,7 @@ export interface ShardedReducerDOOptions {
 
     /**
      * The options of the ingest shards. See `ElasticShardedDO`. One write costs 1 unit.
+     * `maxShards` is at most `maxIngestShards` of `reducerLayers()`. The group rejects the writes above that.
      * `idempotent` defaults to `false` here, because a write that runs two times counts two times.
      */
     ingest: Omit<ElasticShardedDOOptions, "shardGroupName">;
@@ -405,7 +501,11 @@ export interface ShardedReducerDOOptions {
 
     /**
      * The time that an ingest shard collects writes, before it sends the rows of each key. Defaults to 50.
-     * A larger value costs fewer requests, and the reads are more behind. You can change it at any time.
+     * A larger value costs fewer requests, and the reads are more behind.
+     *
+     * It decides the sizes of the layers together with `ingest.maxUnitsPerSecondPerShard`: see `reducerLayers()`. One Durable
+     * Object must be able to take the calls of 4 senders, so the smallest value is 4,000 divided by
+     * `maxUnitsPerSecondPerShard`. A larger value lets the group take more writes.
      */
     flushIntervalMs?: number;
 
@@ -428,7 +528,8 @@ export class ShardedReducerDO<
     readonly ingest: ElasticShardedDO<T>;
     /** The shards that have the results. The partition key is the key of the writes. Use it to call your own RPC methods. */
     readonly roots: StaticShardedDO<T>;
-    #route: Omit<ReducerRoute, "viaMergeShard">;
+    #route: Omit<ReducerRoute, "next">;
+    #layers: ReturnType<typeof reducerLayers>;
 
     constructor(namespace: DurableObjectNamespace<T>, options: ShardedReducerDOOptions) {
         const { numRootShards = 1, flushIntervalMs = 50, locationHint, ingest } = options;
@@ -438,9 +539,23 @@ export class ShardedReducerDO<
         if (!group) {
             throw new Error("Invalid shard group name, must not be empty or only whitespace");
         }
-        this.#route = { group, numRootShards, flushIntervalMs, locationHint };
+        assertPositiveInteger("maxUnitsPerSecondPerShard", ingest.maxUnitsPerSecondPerShard);
+        this.#layers = reducerLayers(ingest.maxUnitsPerSecondPerShard, flushIntervalMs);
+        if (this.#layers.fanIn < 4) {
+            throw new Error(
+                `Invalid flushIntervalMs [${flushIntervalMs}], must be at least ${Math.ceil(4_000 / ingest.maxUnitsPerSecondPerShard)} for maxUnitsPerSecondPerShard [${ingest.maxUnitsPerSecondPerShard}]`,
+            );
+        }
+        this.#route = {
+            group,
+            numRootShards,
+            flushIntervalMs,
+            locationHint,
+            finalMergeShards: this.#layers.finalMergeShards,
+        };
         this.ingest = new ElasticShardedDO(namespace, {
             ...ingest,
+            maxShards: Math.min(ingest.maxShards ?? 1_024, this.#layers.maxIngestShards),
             idempotent: ingest.idempotent ?? false,
             shardGetOptionsFn: ingest.shardGetOptionsFn ?? (() => ({ locationHint })),
             shardGroupName: `${group}-ingest`,
@@ -463,8 +578,24 @@ export class ShardedReducerDO<
     async send(writes: ReducerWrite<Input>[], options?: TryOneOptions): Promise<ElasticResult<void>> {
         return await this.ingest.call((stub, shard) => {
             const target = stub as unknown as ShardedReducerDOTarget<Input, unknown, Result>;
-            return target.reduceIngest({ route: { ...this.#route, viaMergeShard: shard >= DIRECT_SHARDS }, writes });
+            return target.reduceIngest({ route: this.#routeOf(shard), writes });
         }, options);
+    }
+
+    /** The number of an ingest shard gives it the Durable Object that gets its rows. */
+    #routeOf(shard: number): ReducerRoute {
+        const { directShards, nearShards, finalMergeShards, extraMergeShards, fanIn } = this.#layers;
+        if (shard < directShards) {
+            return this.#route;
+        }
+        if (shard < directShards + nearShards) {
+            const next = (shard - directShards) % finalMergeShards;
+            return { ...this.#route, next: { layer: 1, shard: next, numShards: finalMergeShards } };
+        }
+        const next = Math.floor((shard - directShards - nearShards) / fanIn);
+        // The shards below it are in use, so they are the ones that can take its rows.
+        const numShards = Math.min(extraMergeShards, Math.max(2, next + 1));
+        return { ...this.#route, next: { layer: 2, shard: next, numShards } };
     }
 
     /** Returns what `reduceGet()` of your class returns on the root of the key. */

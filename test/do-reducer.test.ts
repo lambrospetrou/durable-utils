@@ -2,7 +2,10 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, it, vi } from "vitest";
 import {
+    oneValue,
     type Reducer,
+    type ReducerNextShard,
+    reducerLayers,
     ShardedReducerDO,
     type ShardedReducerDOOptions,
     ShardedReducerDOPeer,
@@ -52,6 +55,31 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         expect(() => counter({ shardGroupName: " " })).toThrowError("Invalid shard group name");
         expect(() => counter({ numRootShards: 0 })).toThrowError("Invalid numRootShards");
         expect(() => counter({ flushIntervalMs: 1.5 })).toThrowError("Invalid flushIntervalMs");
+        // One Durable Object must be able to take the calls of 4 senders.
+        expect(() => counter({ flushIntervalMs: 3 })).toThrowError("must be at least 4 for maxUnitsPerSecondPerShard");
+        expect(() => counter({ ingest: { maxUnitsPerSecondPerShard: 50 } })).toThrowError("must be at least 80");
+        expect(counter({ flushIntervalMs: 4 }).ingest.width).toBe(1);
+    });
+
+    it("should get the sizes of the layers from the rate of a Durable Object and the flush interval", ({ expect }) => {
+        expect(reducerLayers(400, 50)).toEqual({
+            fanIn: 20,
+            directShards: 2,
+            finalMergeShards: 8,
+            nearShards: 80,
+            extraMergeShards: 80,
+            maxIngestShards: 1_682,
+        });
+        expect(reducerLayers(400, 100)).toMatchObject({ fanIn: 40, directShards: 5, finalMergeShards: 15 });
+        // The smallest group: 1 sender of each kind for the root.
+        expect(reducerLayers(400, 10)).toEqual({
+            fanIn: 4,
+            directShards: 1,
+            finalMergeShards: 1,
+            nearShards: 2,
+            extraMergeShards: 2,
+            maxIngestShards: 11,
+        });
     });
 
     it("should reduce the writes of many keys, and keep a value of 0", async ({ expect }) => {
@@ -77,7 +105,7 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         return (await Promise.all(stubs.map((stub) => stub.calls()))).reduce((n, { merge }) => n + merge, 0);
     };
 
-    it("should merge the deltas of a large group in the merge shards", async ({ expect }) => {
+    it("should merge the deltas of a large group in the two merge layers", async ({ expect }) => {
         const o = options({ ingest: { minShards: 1_024 } });
         const group = new ShardedReducerDO(env.CounterReducerDO, o);
         await Promise.all(
@@ -86,48 +114,100 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
             }),
         );
         await until(async () => expect(await group.get("hot")).toBe(50), 15_000);
-        expect(await merges(o.shardGroupName, "merge", 0, 16)).toBeGreaterThan(0);
+        // Most of the 1,024 ingest shards send to layer 2, and it sends to the 8 shards of layer 1.
+        expect(await merges(o.shardGroupName, "merge2", 0, 48)).toBeGreaterThan(0);
+        expect(await merges(o.shardGroupName, "merge1", 0, 8)).toBeGreaterThan(0);
+        expect(await merges(o.shardGroupName, "merge1", 8, 16)).toBe(0);
         expect(await merges(o.shardGroupName, "ingest", 0, 16)).toBe(0);
+        // The root has the 2 ingest shards and the 8 merge shards as its senders. Each of them sends some times.
+        expect(await merges(o.shardGroupName, "root", 0, 1)).toBeLessThan(40);
     });
 
     /** A client that picks the Durable Object that gets the writes. */
     const direct = (name: string) => ({
-        send: (shard: string, viaMergeShard: boolean, key: string, count: number) =>
+        send: (shard: string, next: ReducerNextShard | undefined, key: string, count: number) =>
             env.CounterReducerDO.getByName(`${name}-${shard}`).reduceIngest({
-                route: { group: name, numRootShards: 1, flushIntervalMs: 20, viaMergeShard },
+                route: { group: name, numRootShards: 1, flushIntervalMs: 20, finalMergeShards: 8, next },
                 writes: Array.from({ length: count }, () => ({ key, value: 1 })),
             }),
         get: (key: string) => env.CounterReducerDO.getByName(`${name}-root-0`).reduceGet(key),
     });
 
-    it("should not call the merge shards that are hot in the rate limiting binding", async ({ expect }) => {
+    const toMerge = { layer: 1, shard: 0, numShards: 8 } as const;
+
+    it("should send to another merge shard when its own fails", async ({ expect }) => {
         const { shardGroupName: name } = options();
         const { send, get } = direct(name);
-        const sender = env.CounterReducerDO.getByName(`${name}-ingest-16`);
-        await sender.configure({ isLimiterFull: true });
-        await send("ingest-16", true, "a", 1);
-        await until(async () => expect((await sender.limiterKeys()).length).toBeGreaterThan(16));
-        expect(await merges(name, "merge", 0, 32)).toBe(0);
-        expect(await sender.waitingRows()).toEqual([{ key: "a", id: "", row: 1 }]);
-        await sender.configure({});
+        const own = env.CounterReducerDO.getByName(`${name}-merge1-0`);
+        await own.configure({ failMerges: true });
+        await send("ingest-2", toMerge, "a", 1);
         await until(async () => expect(await get("a")).toBe(1));
+        expect((await own.calls()).merge).toBe(1);
+        expect(await merges(name, "merge1", 1, 8)).toBe(1);
+        // The sender stays with the other shard for some time.
+        await send("ingest-2", toMerge, "a", 1);
+        await until(async () => expect(await get("a")).toBe(2));
+        expect((await own.calls()).merge).toBe(1);
+        expect(await merges(name, "merge1", 1, 8)).toBe(2);
     });
 
-    it("should use more merge shards when the first ones have no units left", async ({ expect }) => {
+    it("should send to another merge shard when its own has no units left", async ({ expect }) => {
         const { shardGroupName: name } = options();
         const { send, get } = direct(name);
-        const first = Array.from({ length: 16 }, (_, shard) => shard);
-        await Promise.all(first.map((shard) => send(`merge-${shard}`, false, "b", 4_000)));
-        await send("ingest-16", true, "a", 1);
+        await send("merge1-0", undefined, "b", 4_000);
+        await send("ingest-2", toMerge, "a", 1);
         await until(async () => expect(await get("a")).toBe(1));
-        // The first shard rejected the call, and the next one took it.
-        expect(await merges(name, "merge", 0, 16)).toBe(1);
-        expect(await merges(name, "merge", 16, 32)).toBe(1);
-        await until(async () => expect(await get("b")).toBe(16 * 4_000));
+        // Its own shard rejected the call, and another one took it.
+        expect(await merges(name, "merge1", 0, 1)).toBe(1);
+        expect(await merges(name, "merge1", 1, 8)).toBe(1);
+        await until(async () => expect(await get("b")).toBe(4_000));
+    });
+
+    it("should send to another merge shard when its own does not answer", { timeout: 20_000 }, async ({ expect }) => {
+        const { shardGroupName: name } = options();
+        const { send, get } = direct(name);
+        const own = env.CounterReducerDO.getByName(`${name}-merge1-0`);
+        await own.configure({ holdMerges: true });
+        await send("ingest-2", toMerge, "a", 1);
+        await until(async () => expect(await merges(name, "merge1", 1, 8)).toBe(1));
+        await until(async () => expect(await get("a")).toBe(1));
+        // The first shard also has the rows. So they arrive two times when it continues.
+        await own.configure({});
+        await until(async () => expect(await get("a")).toBe(2));
+    });
+
+    it("should send the rows of layer 2 to layer 1, and try again when all the shards fail", async ({ expect }) => {
+        const { shardGroupName: name } = options();
+        const { send, get } = direct(name);
+        const stub = (shard: string) => env.CounterReducerDO.getByName(`${name}-${shard}`);
+        await Promise.all(["merge2-0", "merge2-1"].map((shard) => stub(shard).configure({ failMerges: true })));
+        await send("ingest-90", { layer: 2, shard: 0, numShards: 2 }, "a", 1);
+        await until(async () => expect(await merges(name, "merge2", 0, 2)).toBeGreaterThan(3));
+        expect(await stub("ingest-90").waitingRows()).toEqual([{ key: "a", id: "", row: 1 }]);
+        await stub("merge2-1").configure({});
+        await until(async () => expect(await get("a")).toBe(1));
+        // Shard 1 of layer 2 sends to shard 1 of layer 1.
+        expect((await stub("merge1-1").calls()).merge).toBe(1);
+        expect(await merges(name, "merge1", 0, 8)).toBe(1);
+    });
+
+    it("should reject the calls to a root above its rate", async ({ expect }) => {
+        const results = await runInDurableObject(env.CounterReducerDO.getByName(crypto.randomUUID()), (_, ctx) => {
+            const peer = new ShardedReducerDOPeer<number>(ctx, env.CounterReducerDO, {
+                reducer: oneValue((a, b) => a + b),
+                maxUnitsPerSecond: 5,
+                rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+            });
+            const calls = Array.from({ length: 8 }, () => peer.merge({ keys: [["a", [["", 1]]]] }));
+            return Promise.all(calls).then((all) => [...all, peer.get("a")]);
+        });
+        expect(results.slice(0, 5)).toEqual(Array(5).fill({ ok: true, value: [], cost: 1 }));
+        expect(results.slice(5, 8)).toEqual(Array(3).fill({ ok: false, rejectedBy: "budget", cost: 0 }));
+        expect(results[8]).toBe(5);
     });
 
     it("should grow the ingest shards with the traffic, and need no change of the data", async ({ expect }) => {
-        const o = options({ ingest: { maxUnitsPerSecondPerShard: 20 } });
+        const o = options({ flushIntervalMs: 200, ingest: { maxUnitsPerSecondPerShard: 20 } });
         const shards = new Set<number>();
         let sent = 0;
         for (let i = 0; i < 40; i++) {
@@ -197,24 +277,21 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         it("should only keep the key that a merge shard cannot store", async ({ expect }) => {
             const { shardGroupName: name } = options();
             const stub = (shard: string) => env.ApiUsageReducerDO.getByName(`${name}-${shard}`);
-            const send = (shard: string, viaMergeShard: boolean, writes: ReturnType<typeof log>[]) =>
+            const send = (shard: string, next: ReducerNextShard | undefined, writes: ReturnType<typeof log>[]) =>
                 stub(shard).reduceIngest({
-                    route: { group: name, numRootShards: 1, flushIntervalMs: 20, viaMergeShard },
+                    route: { group: name, numRootShards: 1, flushIntervalMs: 20, finalMergeShards: 1, next },
                     writes,
                 });
-            // All the merge shards that the sender can pick have a large delta that waits for the root.
+            // The merge shard of the sender has a large delta that waits for the root.
             await stub("root-0").configure({ failMerges: true });
-            const shards = Array.from({ length: 16 }, (_, i) => `merge-${i}`);
             // The first one is on its way to the root, and the second one waits behind it.
             for (const path of ["a", "b"]) {
-                for (const shard of shards) await send(shard, false, [log("big", path.repeat(4_500_000))]);
-                await until(
-                    async () => expect((await stub("root-0").calls()).merge).toBeGreaterThanOrEqual(16),
-                    15_000,
-                );
+                await send("merge1-0", undefined, [log("big", path.repeat(4_500_000))]);
+                await until(async () => expect((await stub("root-0").calls()).merge).toBeGreaterThanOrEqual(1), 15_000);
             }
-            await send("ingest-16", true, [log("big", "c".repeat(4_500_000)), log("good", "/a")]);
-            await until(async () => expect(await stub("ingest-16").waitingKeys()).toEqual(["big"]));
+            const next = { layer: 1, shard: 0, numShards: 1 } as const;
+            await send("ingest-2", next, [log("big", "c".repeat(4_500_000)), log("good", "/a")]);
+            await until(async () => expect(await stub("ingest-2").waitingKeys()).toEqual(["big"]));
         });
 
         it("should send fewer rows when all of them are too large for one call", async ({ expect }) => {

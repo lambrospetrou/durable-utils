@@ -140,7 +140,13 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
     const rowGroup = (flushIntervalMs = 20) => {
         const name = crypto.randomUUID();
         const stub = (shard: string) => env.RowsReducerDO.getByName(`${name}-${shard}`);
-        const route: ReducerRoute = { group: name, numRootShards: 1, flushIntervalMs, viaMergeShard: true };
+        const route: ReducerRoute = {
+            group: name,
+            numRootShards: 1,
+            flushIntervalMs,
+            finalMergeShards: 8,
+            next: { layer: 1, shard: 0, numShards: 8 },
+        };
         return {
             stub,
             root: stub("root-0"),
@@ -184,7 +190,7 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
         await until(async () => expect(await readFile(group, bytes.length)).toEqual(expected), 20_000);
         await until(async () => expect(await group.stub("ingest-16").waitingRows()).toEqual([]));
         // One call has about 8 MB, because the limit is 32 MiB, and the rows of a call are in memory.
-        const calls = await Promise.all(Array.from({ length: 16 }, (_, i) => group.stub(`merge-${i}`).calls()));
+        const calls = await Promise.all(Array.from({ length: 8 }, (_, i) => group.stub(`merge1-${i}`).calls()));
         expect(calls.reduce((n, { merge }) => n + merge, 0)).toBeGreaterThanOrEqual(4);
     });
 
@@ -213,7 +219,7 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
         const sender = stub("ingest-0");
         const send = (byte: number) =>
             sender.reduceIngest({
-                route: { ...route, viaMergeShard: false },
+                route: { ...route, next: undefined },
                 writes: [{ key: "k", value: { file: "f", bytes: Uint8Array.of(byte) } }],
             });
         await root.configure({ holdMerges: true });
@@ -247,7 +253,7 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
         "should undo the writes of a function that fails (%s)",
         async (failure, { expect }) => {
             const { stub, root, send, route } = rowGroup();
-            const [ingest, merge] = [stub("ingest-16"), stub("merge-0")];
+            const [ingest, merge] = [stub("ingest-16"), stub("merge1-0")];
             const error = failure === "throw" ? "simulated reducer error" : "must be synchronous";
 
             await ingest.fail(failure);
@@ -262,7 +268,7 @@ describe("ShardedReducerDO with many rows for each key", { timeout: 40_000 }, ()
             expect(await ingest.waitingRows()).toEqual([]);
 
             await merge.fail(failure);
-            const toMerge = { route: { ...route, viaMergeShard: false }, keys: [["k", [["a", [1]]]]] } as const;
+            const toMerge = { route: { ...route, next: undefined }, keys: [["k", [["a", [1]]]]] } as const;
             expect(await merge.reduceMerge(structuredClone(toMerge) as any)).toMatchObject({
                 ok: true,
                 value: [["k", expect.stringContaining(error)]],

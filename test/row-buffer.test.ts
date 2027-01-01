@@ -283,6 +283,21 @@ describe("RowBuffer", () => {
         );
     });
 
+    it("should wait before the next batch of a target with many rows", async ({ expect }) => {
+        await withBuffer(
+            async ({ calls, put, stored }) => {
+                for (let i = 0; i < 12; i++) put("a", `${i}`, i);
+                await until(() => expect(calls.length).toBe(1));
+                await scheduler.wait(30);
+                expect(calls.length).toBe(1);
+                await until(() => expect(stored()).toEqual([]));
+                expect(calls.map(({ keys }) => keys[0]![1].length)).toEqual([4, 4, 4]);
+            },
+            () => TAKEN,
+            { flushIntervalMs: 60 },
+        );
+    });
+
     it("should wait longer after each rejection", async ({ expect }) => {
         await withBuffer(
             async ({ calls, put, stored }) => {

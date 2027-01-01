@@ -340,7 +340,8 @@ export class RowBuffer<Row> {
                 this.#calls.delete(lane);
                 this.#bytesInCalls -= batch.size;
                 if (batch.isMoreWaiting) {
-                    this.#setTimer(Date.now());
+                    // Not immediately, so that a sender with many rows does not call its target more often than the others.
+                    this.#setTimer(Date.now() + this.#stepMs());
                 }
             }),
         );
