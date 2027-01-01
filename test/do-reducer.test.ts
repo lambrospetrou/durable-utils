@@ -163,17 +163,18 @@ describe.concurrent("ShardedReducerDO", { timeout: 20_000 }, () => {
         await until(async () => expect(await get("b")).toBe(4_000));
     });
 
-    it("should send to another merge shard when its own does not answer", { timeout: 20_000 }, async ({ expect }) => {
+    it("should wait for a merge shard that does not answer, so that no row arrives two times", async ({ expect }) => {
         const { shardGroupName: name } = options();
         const { send, get } = direct(name);
         const own = env.CounterReducerDO.getByName(`${name}-merge1-0`);
         await own.configure({ holdMerges: true });
         await send("ingest-2", toMerge, "a", 1);
-        await until(async () => expect(await merges(name, "merge1", 1, 8)).toBe(1));
-        await until(async () => expect(await get("a")).toBe(1));
-        // The first shard also has the rows. So they arrive two times when it continues.
+        await until(async () => expect((await own.calls()).merge).toBe(1));
+        await scheduler.wait(300);
+        expect(await merges(name, "merge1", 1, 8)).toBe(0);
         await own.configure({});
-        await until(async () => expect(await get("a")).toBe(2));
+        await until(async () => expect(await get("a")).toBe(1));
+        expect(await merges(name, "merge1", 0, 8)).toBe(1);
     });
 
     it("should send the rows of layer 2 to layer 1, and try again when all the shards fail", async ({ expect }) => {

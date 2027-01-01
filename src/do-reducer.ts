@@ -25,8 +25,8 @@ export type { ReducerRow, ReducerRows, RefusedKey };
  *            root-0..R-1     StaticShardedDO: hash(key) % R, has the result <── get()
  * ```
  *
- * The number of an ingest shard gives it its merge shard. When that one is full, fails, or does not answer, the rows go to
- * another shard of the same layer. `reducerLayers()` has the sizes.
+ * The number of an ingest shard gives it its merge shard. When that one is full or fails, the rows go to another shard of
+ * the same layer. `reducerLayers()` has the sizes.
  *
  * An ingest shard only has rows that are on their way to a root. So the number of ingest shards can change at any time, and a
  * shard that gets no new writes sends the rest of its rows on its own timer.
@@ -39,8 +39,6 @@ export type { ReducerRow, ReducerRows, RefusedKey };
  * - A read is behind the writes by about one `flushIntervalMs` for each hop: 1 hop for a small group, and at most 3.
  */
 
-/** A call to a merge shard that is longer than this time goes to another merge shard. */
-const MERGE_CALL_TIMEOUT_MS = 2_000;
 /** The merge shards that one call tries. */
 const MERGE_ATTEMPTS = 3;
 /** A sender that left its merge shard tries it again after this time. */
@@ -100,22 +98,6 @@ export function reducerLayers(maxUnitsPerSecond: number, flushIntervalMs: number
         /** The largest number of ingest shards. */
         maxIngestShards: directShards + nearShards + extraMergeShards * fanIn,
     };
-}
-
-/** Rejects when the call has no result after the time. The call can still do its work later. */
-async function withTimeout<T>(call: PromiseLike<T>, ms: number): Promise<T> {
-    const result = Promise.resolve(call);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`No answer after ${ms} ms`)), ms);
-    });
-    try {
-        return await Promise.race([result, timeout]);
-    } finally {
-        clearTimeout(timer);
-        // An error after the timeout has no other reader.
-        result.catch(() => {});
-    }
 }
 
 export interface ReducerWrite<Input> {
@@ -446,7 +428,7 @@ export class ShardedReducerDOPeer<Input, Row = Input, RootRow = Row> {
             tried.push(shard);
             let last: () => WorkResult<RefusedKey[]>;
             try {
-                const result = await withTimeout(merge(`${target}-${shard}`, routeOf(shard)), MERGE_CALL_TIMEOUT_MS);
+                const result = await merge(`${target}-${shard}`, routeOf(shard));
                 if (result.ok) {
                     if (shard === next.shard) {
                         this.#away = undefined;

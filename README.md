@@ -345,9 +345,21 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 
 ## ShardedReducerDO
 
-`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by one or two times `flushIntervalMs`, which is 50 ms by default, and the time of the calls.
+`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by one to three times `flushIntervalMs`, which is 50 ms by default, and the time of the calls.
 
 Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. So a root gets at most some hundred calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
+
+A small group sends its rows directly to the root. In a larger group, merge shards take the rows of many Durable Objects, merge them, and send them on. So the number of senders of a root is fixed, and it does not grow with the traffic:
+
+```text
+send() ──> ingest shards ──────────────────────────────────> root <── get()
+                 ├───────────────────────> merge layer 1 ──────┘
+                 └──> merge layer 2 ──────────┘
+```
+
+-   The number of an ingest shard gives it its merge shard. When that merge shard is full or fails, the rows go to another shard of the same layer.
+-   The sizes of the layers come from `ingest.maxUnitsPerSecondPerShard` and `flushIntervalMs`, and `reducerLayers()` returns them. With 400 units and 50 ms, a root has 10 senders, merge layer 1 has 8 shards, merge layer 2 has up to 80 shards, and the group has up to 1,682 ingest shards. Above that, `send()` rejects the writes.
+-   One Durable Object must be able to take the calls of 4 senders, so `flushIntervalMs` must be at least 4,000 divided by `maxUnitsPerSecondPerShard`. A larger `flushIntervalMs` gives larger layers.
 
 It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`. The Durable Object class must use the SQLite storage backend.
 

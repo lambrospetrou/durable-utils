@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { DurableObject } from "cloudflare:workers";
 import {
     oneValue,
+    reducerLayers,
     ShardedReducerDO,
     ShardedReducerDOPeer,
     type ReducerIngestMessage,
@@ -27,6 +28,8 @@ type State = Map<number, Map<number, number>>;
 const IDS_KEY = "ids";
 const BUCKET_MS = 10;
 const MAX_UNITS_PER_SECOND = 400;
+/** The default of `ShardedReducerDO`. */
+const FLUSH_INTERVAL_MS = 50;
 const RATE_LIMIT = 50_000;
 
 const add = <K>(map: Map<K, number>, key: K, count: number) => map.set(key, (map.get(key) ?? 0) + count);
@@ -67,7 +70,7 @@ let isolateId: string | undefined;
 const logError = console.error;
 console.error = (...args) => {
     const { target } = (args[0] ?? {}) as { target?: string };
-    const [, group, kind] = /^(.*)-(root|merge)\b/.exec(target ?? "") ?? [];
+    const [, group, kind] = /^(.*)-(root|merge)\d?\b/.exec(target ?? "") ?? [];
     if (group) add(failedFlushes, `${group}/${kind}`, 1);
     else logError(...args);
 };
@@ -196,7 +199,7 @@ export class BenchReducerDO extends DurableObject<BenchEnv> {
 
     stats() {
         isolateId ??= crypto.randomUUID();
-        const group = this.ctx.id.name!.replace(/-(root|ingest|merge)-\d+$/, "");
+        const group = this.ctx.id.name!.replace(/-(root|ingest|merge\d)-\d+$/, "");
         const failed = {
             merge: failedFlushes.get(`${group}/merge`) ?? 0,
             root: failedFlushes.get(`${group}/root`) ?? 0,
@@ -304,14 +307,22 @@ async function stats(env: BenchEnv, name: string, params: URLSearchParams) {
         Promise.all(ids.map(async (id) => ({ id, ...(await env.REDUCER.getByName(`${name}-${kind}-${id}`).stats()) })));
     const ingest = await read("ingest", (params.get("shards") || "0").split(",").map(Number));
     const merge = [];
-    // All the shards below the width of the group have merges, so 8 empty ones are the end.
-    for (let id = 0; id < 256; id += 8) {
-        const next = await read(
-            "merge",
-            Array.from({ length: 8 }, (_, i) => id + i),
-        );
-        merge.push(...next.filter(({ merges, rejectedMerges, recovered }) => merges + rejectedMerges + recovered > 0));
-        if (next.every(({ merges, recovered }) => merges + recovered === 0)) break;
+    // First merge layer 1, and then merge layer 2. The shards of a layer that are in use have no gaps.
+    const layers = reducerLayers(MAX_UNITS_PER_SECOND, FLUSH_INTERVAL_MS);
+    for (const [kind, numShards] of [
+        ["merge1", layers.finalMergeShards],
+        ["merge2", layers.extraMergeShards],
+    ] as const) {
+        for (let id = 0; id < numShards; id += 8) {
+            const next = await read(
+                kind,
+                Array.from({ length: Math.min(8, numShards - id) }, (_, i) => id + i),
+            );
+            merge.push(
+                ...next.filter(({ merges, rejectedMerges, recovered }) => merges + rejectedMerges + recovered > 0),
+            );
+            if (next.every(({ merges, recovered }) => merges + recovered === 0)) break;
+        }
     }
     const colos = await Promise.all(
         ["root-0", ...ingest.slice(0, 5).map(({ id }) => `ingest-${id}`)].map((shard) =>
@@ -331,6 +342,7 @@ export default {
         const name = params.get("group") ?? "";
         const group = new ShardedReducerDO<BenchReducerDO>(env.REDUCER, {
             shardGroupName: name,
+            flushIntervalMs: FLUSH_INTERVAL_MS,
             ingest: {
                 maxUnitsPerSecondPerShard: MAX_UNITS_PER_SECOND,
                 minShards: Number(params.get("minShards")) || undefined,
@@ -358,10 +370,12 @@ export default {
                 return Response.json(await env.REDUCER.getByName(`${name}-root-0`).ids());
             case "/crash":
             case "/clean": {
-                // `shards` ingest shards, the first 32 merge shards, and the root.
+                // `shards` ingest shards, all the merge shards, and the root.
+                const layers = reducerLayers(MAX_UNITS_PER_SECOND, FLUSH_INTERVAL_MS);
                 const names = [
                     ...Array.from({ length: Number(params.get("shards")) }, (_, id) => `ingest-${id}`),
-                    ...Array.from({ length: 32 }, (_, id) => `merge-${id}`),
+                    ...Array.from({ length: layers.finalMergeShards }, (_, id) => `merge1-${id}`),
+                    ...Array.from({ length: layers.extraMergeShards }, (_, id) => `merge2-${id}`),
                     "root-0",
                 ];
                 const stubs = names.map((shard) => env.REDUCER.getByName(`${name}-${shard}`));
