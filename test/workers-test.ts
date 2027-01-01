@@ -1,12 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { RegionPlaceableTarget, RegionPlaceableWorkerEntrypoint } from "../src/experimental/region-placer";
 import {
-    AcceptorClient,
-    PrepareNode,
-    AcceptNode,
-    PrepareResult,
-    AcceptResult,
-    BallotNumber,
+    CASPaxosAcceptor,
+    type CASPaxosMessage,
+    type CASPaxosNode,
+    type CASPaxosReply,
 } from "../src/experimental/consensus/caspaxos";
 import { WorkBudget, type WorkResult } from "../src/work-budget";
 export { RegionPlacer, RegionPlacerDO } from "../src/experimental/region-placer";
@@ -29,29 +27,20 @@ export class SQLiteDO extends DurableObject {
     }
 }
 
-export class CASPaxosDO extends DurableObject implements PrepareNode, AcceptNode {
-    private acceptorClient: AcceptorClient;
-    constructor(ctx: DurableObjectState, env: Env) {
-        super(ctx, env);
-        this.acceptorClient = new AcceptorClient(ctx.storage);
+export class CASPaxosDO extends DurableObject implements CASPaxosNode {
+    #acceptor = new CASPaxosAcceptor(this.ctx.storage);
+
+    caspaxos(message: CASPaxosMessage): CASPaxosReply {
+        return this.#acceptor.handle(message);
     }
 
-    async actorId() {
-        return String(this.ctx.id);
+    /** A key of the class itself, next to the keys of the acceptor. */
+    putOwn(key: string, value: string) {
+        this.ctx.storage.kv.put(key, value);
     }
 
-    async prepare(key: string, tick: BallotNumber, extra?: any): Promise<PrepareResult> {
-        return await this.acceptorClient.prepare(key, tick, extra);
-    }
-
-    async accept(
-        key: string,
-        ballot: BallotNumber,
-        value: any,
-        promise: BallotNumber,
-        extra?: any,
-    ): Promise<AcceptResult> {
-        return await this.acceptorClient.accept(key, ballot, value, promise, extra);
+    entries(): [string, unknown][] {
+        return [...this.ctx.storage.kv.list()];
     }
 }
 
