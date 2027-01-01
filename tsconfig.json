@@ -14,5 +14,6 @@
         "stripInternal": true,
         "types": ["@cloudflare/workers-types"]
     },
-    "exclude": ["node_modules", "dist", "test/**/*.ts"]
+    // RegionPlacer is not ready, so the package does not have it. The tests and the example use its source.
+    "exclude": ["node_modules", "dist", "test/**/*.ts", "src/experimental/region-placer.ts"]
 }

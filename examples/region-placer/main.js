@@ -1,7 +1,7 @@
 import {
     RegionPlaceableWorkerEntrypoint,
-} from "durable-utils/experimental/region-placer.esm";
-export { RegionPlacer, RegionPlacerDO } from "durable-utils/experimental/region-placer.esm";
+} from "../../src/experimental/region-placer";
+export { RegionPlacer, RegionPlacerDO } from "../../src/experimental/region-placer";
 
 export default {
     async fetch(request, env, ctx) {
