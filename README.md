@@ -11,6 +11,7 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 -   [StaticShardedDO](#staticshardeddo)
 -   [ElasticShardedDO](#elasticshardeddo)
 -   [RateLimiter](#ratelimiter)
+-   [CASPaxosRegister (experimental)](#caspaxosregister-experimental)
 -   [Durable Objects Utilities](#durable-objects-utilities)
 -   [Retry Utilities](#retry-utilities)
 
@@ -414,6 +415,103 @@ Here only the binding limits the rate, so the limit is approximate, and each Clo
 -   **Start with the same `maxUnitsPerSecond` in the limiter and in `WorkBudget`.** Cloudflare locations do not share the counts of the binding, so use a smaller number in the limiter when the requests for one key come from many locations. `WorkBudget` counts all of them.
 -   **A restart of the Durable Object sets the count of `WorkBudget` to 0**, so the Durable Object can use up to `maxUnitsPerSecond` more units in that second. Most Durable Objects can accept this. When yours restarts often, also give it a rate limiting binding: `new WorkBudget({ maxUnitsPerSecond: 400, rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000, key: ctx.id.toString() } })`. It can be the binding of the callers, because the keys are different. Each request that finds units left in memory then waits for one question to the binding, and each `work.charge()` that increases the cost asks one more time. This also works for the shards of an `ElasticShardedDO` group.
 
+## CASPaxosRegister (experimental)
+
+> [!WARNING]
+> This utility is experimental. Its API and the data that it stores can change in a later version, and a later version can be unable to read the values of this one.
+
+`CASPaxosRegister` keeps small values in a group of Durable Objects in different locations, and the values stay available while a majority of the group answers.
+Use it for a value that must survive the loss of a region and that changes rarely, such as a configuration, a lease, or a routing table.
+
+There is no leader and no coordinator. Each Worker or Durable Object can read and write, and all of them see the writes in one order (the operations are linearizable). It uses the [CASPaxos](https://arxiv.org/abs/1802.07000) protocol.
+
+When the availability of one Durable Object is enough for you, use one Durable Object: it is faster and cheaper. Cloudflare already copies the storage of each Durable Object to other data centers near it.
+
+### Example
+
+In your Durable Object class, make a `CASPaxosAcceptor`, and give it each message. The class must use the [SQLite storage backend](https://developers.cloudflare.com/durable-objects/best-practices/access-durable-objects-storage/#create-sqlite-backed-durable-object-class):
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import {
+    CASPaxosAcceptor,
+    type CASPaxosMessage,
+    type CASPaxosNode,
+    type CASPaxosReply,
+} from "durable-utils/experimental/caspaxos";
+
+export class RegisterDO extends DurableObject implements CASPaxosNode {
+    #acceptor = new CASPaxosAcceptor(this.ctx.storage);
+
+    caspaxos(message: CASPaxosMessage): CASPaxosReply {
+        return this.#acceptor.handle(message);
+    }
+}
+```
+
+In your Worker, or in another Durable Object, make a `CASPaxosRegister` with the namespace, the name of the group, and the number of Durable Objects for each [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/#provide-a-location-hint):
+
+```ts
+import { CASPaxosRegister } from "durable-utils/experimental/caspaxos";
+
+const register = new CASPaxosRegister(env.REGISTER_DO, {
+    name: "settings",
+    locations: { weur: 1, enam: 1, apac: 1 },
+});
+
+// A key that was never written has the value `null` and the version 0.
+const { value, version } = await register.get<Limits>("limits");
+
+// Writes only if the key still has this version.
+const result = await register.compareAndSet("limits", version, { maxUsers: 10 });
+if (!result.ok) {
+    // Another caller wrote first. The result has the current value and its version.
+}
+
+// Changes the value with a function of the current value.
+await register.update<Limits>("limits", (limits) => ({ ...limits, maxUsers: (limits?.maxUsers ?? 0) + 1 }));
+```
+
+The TypeScript types have the documentation of each option.
+
+### Results and errors
+
+| What happened                                                          | Result                                                                    |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| The read found the value                                               | `{ value, version }`                                                      |
+| The write was applied                                                  | `{ value, version }`, and `ok: true` for `compareAndSet()`                |
+| `compareAndSet()` found another version                                | `{ ok: false, value, version }` with the current value                    |
+| No majority accepted the operation in any attempt                      | It throws `CASPaxosNoQuorumError`. **The value did not change.**          |
+| Some Durable Objects got the write, and no attempt found what happened | It throws `CASPaxosUnknownOutcomeError`. **The write is applied or not.** |
+| The function of `update()` threw an error                              | It throws this error. The value did not change.                           |
+
+-   **A write is applied one time or not at all**, also when the register sends it more than one time.
+-   **After a `CASPaxosNoQuorumError`, it is safe to do the operation again.** Either other callers wrote the same key at the same time, or too many Durable Objects did not answer. `cause` has the last error of a Durable Object.
+-   **After a `CASPaxosUnknownOutcomeError`, read the key** to find if your write is there, for example with an ID that you put into the value. A write with an unknown outcome can also be applied later, when another caller finds it in a Durable Object. So do not send a write again that is not safe to apply two times.
+-   The result of a write has the value that this write made. Another caller can have written a newer value already.
+
+### How it works
+
+1.  A read asks all the Durable Objects for their value. When a majority has the value of the same round, this is the result. This takes one round trip, and it writes nothing.
+2.  A write, or a read that found different values, runs a round with a new ballot number. First a majority must promise to refuse older ballots, and each Durable Object returns its value. Then the caller applies the change to the newest of these values, and a majority must accept the result.
+3.  When another caller used a newer ballot in the meantime, the round fails. The caller waits a random time, and starts a new round.
+4.  Each value has the IDs of its last 8 writes. So a caller that does not know if a round wrote its value finds the answer in the next round, and does not write it again.
+
+A write without a conflict takes two round trips to the Durable Objects. For a group of `N` Durable Objects, a read is `N` requests, and a write is `2 × N` requests and `2 × N` rows written.
+
+### Rules
+
+-   **All the callers of a group must use the same `name` and the same total of `locations`.** The total is a part of the identity of the group: for a group of 3, the Durable Objects have the names `${name}-3-0`, `${name}-3-1`, and `${name}-3-2`. A caller with another total uses other Durable Objects, and does not see the values of this group. This is necessary, because majorities of groups with different sizes can have no Durable Object in common. To change the size, make a new group, and copy the values.
+-   **Spread the Durable Objects so that no location has a majority**, when the group must survive the loss of a location. For example, `{ weur: 1, enam: 1, apac: 1 }` works without one of its locations, and `{ weur: 2, enam: 1 }` does not work without `weur`. A location hint is not a guarantee, and it has an effect only when a Durable Object is created.
+-   **Keep the values small, and write them rarely.** Each write sends the full value to each Durable Object, and a value must fit into the [limits of the key-value storage](https://developers.cloudflare.com/durable-objects/platform/limits/). Callers that write the same key at the same time make each other slower, and an operation fails after `maxAttempts` rounds. Different keys do not disturb each other.
+-   **The function of `update()` must only compute the new value.** It can run more than one time, it can get a value that no caller sees later, and it must not wait. It gets a copy of the value, which it can change and return. When it throws an error, the register first commits the value that the function got, and then `update()` throws the error. So the error is the result for a value that all the callers see.
+-   A value can be each type that the [structured clone algorithm](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Structured_clone_algorithm) supports. `undefined` becomes `null`. The register writes a copy of the value. A value that cannot be cloned, such as a function or a promise, makes the operation throw the error of `structuredClone()`, and the key does not change. A value that is too large for the storage fails in the Durable Objects, and the operation throws `CASPaxosUnknownOutcomeError` with the error of the storage as `cause`.
+-   **A key cannot be deleted.** Write `null` to remove its value. The Durable Objects keep one small row for each key that was read with a round or written.
+-   The acceptor uses only storage keys that start with `__caspaxos/`, so the Durable Object class can also store its own data. **Do not change or delete these keys, and do not restore an older state of the storage**: a group that loses the storage of a majority can return older values.
+-   The clocks of the callers do not need to be correct. A caller with a clock that is behind only needs one more round trip for its first write.
+-   To keep a group in a jurisdiction, give `env.REGISTER_DO.jurisdiction("eu")` as the namespace.
+-   Each round waits at most `timeoutMs` for a Durable Object, which is 3 seconds by default. An operation tries at most `maxAttempts` rounds, which is 8 by default, and waits up to `maxDelayMs` between two rounds. So an operation can take more than one minute when most of the Durable Objects do not answer. Set smaller values when the caller cannot wait.
+
 ## Durable Objects Utilities
 
 Helper functions for working with Cloudflare Durable Objects.
@@ -555,3 +653,4 @@ Each utility accepts only the functions that it uses, so a smaller object is als
 | `ElasticShardedDO` | `now`, `random`  |
 | `WorkBudget`       | `now`            |
 | `RateLimiter`      | `now`            |
+| `CASPaxosRegister` | all of them      |

@@ -14,6 +14,7 @@ build({
         "src/experimental/region-placer.ts",
         "src/elastic-sharded-do.ts",
         "src/rate-limit.ts",
+        "src/experimental/consensus/caspaxos.ts",
     ],
     bundle: true,
     // minify: true,

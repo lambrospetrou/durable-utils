@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+-   Added `durable-utils/experimental/caspaxos`, with `CASPaxosRegister` and `CASPaxosAcceptor`. They keep small values in a group of Durable Objects in different locations, without a leader, and the values stay available while a majority of the group answers. It is experimental: its API and its stored data can change in a later version. The `durable-utils` root import does not have it.
 -   Added the optional `rateLimit` option to `WorkBudget`. The Durable Object then also counts its units with a rate limiting binding, so a restart does not give it new units in the same second. It is for Durable Objects that restart often.
 
 ## 0.4.0 (2026-12-25)

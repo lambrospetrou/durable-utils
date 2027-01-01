@@ -38,6 +38,10 @@
         "./rate-limit": {
             "types": "./rate-limit.d.ts",
             "default": "./rate-limit.esm.js"
+        },
+        "./experimental/caspaxos": {
+            "types": "./experimental/consensus/caspaxos.d.ts",
+            "default": "./experimental/consensus/caspaxos.esm.js"
         }
     },
     "scripts": {
