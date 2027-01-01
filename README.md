@@ -10,6 +10,7 @@ For changes between versions checkout the [CHANGELOG](./CHANGELOG.md).
 -   [SQLite Schema migrations](#sqlite-schema-migrations)
 -   [StaticShardedDO](#staticshardeddo)
 -   [ElasticShardedDO](#elasticshardeddo)
+-   [ShardedReducerDO](#shardedreducerdo)
 -   [RateLimiter](#ratelimiter)
 -   [Durable Objects Utilities](#durable-objects-utilities)
 -   [Retry Utilities](#retry-utilities)
@@ -341,6 +342,173 @@ async search(query: string): Promise<WorkResult<Row[]>> {
 -   **An `.overloaded` error that leaves your handler counts as an overload of this shard.** The group grows, and sends the request to another shard, unless `idempotent` is `false`. `WorkBudget` does not change the errors of the handler, and an error of another Durable Object that the handler calls can have this property. When only the other object is overloaded, more shards do not help, so catch the error and throw a new one: `throw new Error("The other object is busy", { cause: error })`.
 -   **The API of version 0.3.9 still works, but it is deprecated:** `one()`, `tryOne()`, `ElasticShard`, and the types and errors of these. Import them, and the `ElasticShardedDO` that you use with them, from `durable-utils/elastic-sharded-do`. Only the `maxRpsPerShard` option has a new name, `maxUnitsPerSecondPerShard`. The two APIs work together, so you can change the callers and the Durable Objects one at a time. With TypeScript, change the type of the RPC method first, because `call()` does not accept `ElasticReply`. The changelog has the new name of each one.
 -   **To use an existing Durable Object class**, add a new RPC method that wraps the old one, and deploy it before the first caller. The other callers of the old method do not change.
+
+## ShardedReducerDO
+
+`ShardedReducerDO` is for a high rate of writes where each write is only a part of the result. It spreads the writes over many Durable Objects, and brings the result of each key together in one of them. So a read is one call, and you do not have to ask all the Durable Objects and merge their answers. The result is eventually consistent: it is behind the writes by one to three times `flushIntervalMs`, which is 50 ms by default, and the time of the calls.
+
+Any Durable Object of an [elastic group](#elasticshardeddo) takes a write, merges it with the other writes of the same key, and sends the rows to the root of the key. So a root gets at most some hundred calls each second, and not all the writes. A write is in storage before `send()` returns, and the group sends it until the root has it.
+
+A small group sends its rows directly to the root. In a larger group, merge shards take the rows of many Durable Objects, merge them, and send them on. So the number of senders of a root is fixed, and it does not grow with the traffic:
+
+```text
+send() ──> ingest shards ──────────────────────────────────> root <── get()
+                 ├───────────────────────> merge layer 1 ──────┘
+                 └──> merge layer 2 ──────────┘
+```
+
+-   The number of an ingest shard gives it its merge shard. When that merge shard is full or fails, the rows go to another shard of the same layer.
+-   The sizes of the layers come from `ingest.maxUnitsPerSecondPerShard` and `flushIntervalMs`, and `reducerLayers()` returns them. With 400 units and 50 ms, a root has 10 senders, merge layer 1 has 8 shards, merge layer 2 has up to 80 shards, and the group has up to 1,682 ingest shards. Above that, `send()` rejects the writes.
+-   One Durable Object must be able to take the calls of 4 senders, so `flushIntervalMs` must be at least 4,000 divided by `maxUnitsPerSecondPerShard`. A larger `flushIntervalMs` gives larger layers.
+
+It uses the same [rate limiting binding](#elasticshardeddo) as `ElasticShardedDO`. The Durable Object class must use the SQLite storage backend.
+
+### Example
+
+Many services know a part of each order of a shop: one has the customer, and another one has the status. The root has the full orders. The key is the shop, and each order is a row:
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { ShardedReducerDOPeer, type ReducerIngestMessage, type ReducerMergeMessage } from "durable-utils/do-reducer";
+
+type Order = { customer?: string; status?: string; total?: number };
+type OrderPart = Order & { orderId: string };
+
+export class OrdersDO extends DurableObject<Env> {
+    // One class has all the roles of the group, and the peer does the work.
+    #peer = new ShardedReducerDOPeer<OrderPart, Order>(this.ctx, this.env.ORDERS_DO, {
+        reducer: {
+            // A write arrives. `rows` has the rows of the shop that wait in this Durable Object.
+            ingest: (rows, { orderId, ...part }) => {
+                rows.put(orderId, { ...rows.get(orderId), ...part });
+            },
+            // The rows of another Durable Object arrive. In the root, `rows` has the full result of the shop.
+            merge: (rows, incoming) => {
+                for (const [orderId, part] of incoming) {
+                    rows.put(orderId, { ...rows.get(orderId), ...part });
+                }
+            },
+        },
+        maxUnitsPerSecond: 400,
+        rateLimit: { binding: this.env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+    });
+
+    async reduceIngest(msg: ReducerIngestMessage<OrderPart>) {
+        return this.#peer.ingest(msg);
+    }
+    async reduceMerge(msg: ReducerMergeMessage<Order>) {
+        return this.#peer.merge(msg);
+    }
+    async alarm() {
+        await this.#peer.alarm();
+    }
+
+    // What `get()` returns. It runs in the root, and you choose what it reads.
+    async reduceGet(shop: string) {
+        return Object.fromEntries(this.#peer.rows(shop).list());
+    }
+    // You can add your own methods.
+    async order(shop: string, orderId: string) {
+        return this.#peer.rows(shop).get(orderId);
+    }
+}
+```
+
+In your Worker, or in another Durable Object:
+
+```ts
+import { ShardedReducerDO } from "durable-utils/do-reducer";
+
+const orders = new ShardedReducerDO(env.ORDERS_DO, {
+    shardGroupName: "orders",
+    ingest: {
+        maxUnitsPerSecondPerShard: 400,
+        rateLimit: { binding: env.ELASTIC_RATE_LIMITER, limit: 50_000 },
+    },
+});
+
+const result = await orders.send([{ key: "shop-1", value: { orderId: "o-7", status: "paid" } }]);
+// A moment later:
+const all = await orders.get("shop-1");
+const one = await orders.roots.one("shop-1", async (root) => await root.order("shop-1", "o-7"));
+```
+
+All the keys are in one root by default, so one call can also read many keys. With more roots (`numRootShards`), each root has a part of the keys.
+
+### Rules
+
+-   **The writes arrive in any order and grouping**, so the reducer must be pure, associative, and commutative. In the example, two writes of the same field can arrive in the wrong order. When this can occur, put the time of the write in the row, and keep the newer one.
+-   **A write can arrive two times** after a failed call or a crash. This changes nothing when a row replaces the row with the same ID, as in the example. A sum counts it two times.
+-   **Each function of the reducer runs in a transaction.** When it throws an error, everything that it wrote to the storage is undone, also in your own tables. An error in `ingest` undoes all the writes of the `send()`. The functions must be synchronous.
+-   **One row can have at most 8 MB, and a key can have many rows.** Divide a large write into rows in `ingest`, with `bytes.slice()` and not `bytes.subarray()`, which keeps all the bytes. The rows then arrive in more than one call, so when a reader must know that all of them are there, store their number.
+
+### One value for each key
+
+When one row is enough, `oneValue()` makes the reducer. Its functions get and return the value, and `this.#peer.get(key)` reads it:
+
+```ts
+import { oneValue } from "durable-utils/do-reducer";
+
+const counter = oneValue<number>((a, b) => a + b);
+
+// With different types for the writes, the row on its way to the root, and the value in the root:
+type Sum = { sum: number; count: number };
+const average = oneValue<number, Sum, Sum & { average: number }>({
+    ingest: (waiting = { sum: 0, count: 0 }, value) => ({ sum: waiting.sum + value, count: waiting.count + 1 }),
+    merge: (a, b) => ({ sum: a.sum + b.sum, count: a.count + b.count }),
+    applyToRoot: (value = { sum: 0, count: 0, average: 0 }, { sum, count }) => {
+        const total = { sum: value.sum + sum, count: value.count + count };
+        return { ...total, average: total.sum / total.count };
+    },
+});
+```
+
+`oneValue()` returns an ordinary reducer, so you can write such functions for your own types of rows.
+
+### Your own tables in the root
+
+By default, the root uses `merge`, and the library stores the rows. Use `applyToRoot` to store the result in your own way, and read it with any SQL in your RPC methods:
+
+```ts
+reducer: {
+    ingest,
+    merge,
+    applyToRoot: (_, incoming, shop) => {
+        for (const [orderId, { customer = null, status = null }] of incoming) {
+            this.ctx.storage.sql.exec(
+                `INSERT INTO orders (shop, id, customer, status) VALUES (?, ?, ?, ?)
+                ON CONFLICT (shop, id) DO UPDATE SET
+                    customer = COALESCE(excluded.customer, customer),
+                    status = COALESCE(excluded.status, status)`,
+                shop, orderId, customer, status,
+            );
+        }
+    },
+},
+```
+
+### Writes from a stream
+
+Read the stream in your Worker, or in a Durable Object, and call `send()` many times. Then the stream is never in memory as a whole, and each batch goes to another ingest shard:
+
+```ts
+let writes: { key: string; value: number }[] = [];
+const sendBatch = async () => {
+    // No shard took a rejected batch, so it is safe to send it again.
+    while (!(await group.send(writes)).ok) {
+        await scheduler.wait(100);
+    }
+    writes = [];
+};
+for await (const line of readLines(request.body)) {
+    const [key, count] = line.split(" ");
+    writes.push({ key, value: Number(count) });
+    if (writes.length === 100) await sendBatch();
+}
+if (writes.length > 0) await sendBatch();
+```
+
+[test/reducer-stream.ts](./test/reducer-stream.ts) has the full example, with `readLines()`. The loop waits for each batch, so a busy group slows the sender of the stream down. The stream is not one transaction: when it breaks, the batches before stay.
 
 ## RateLimiter
 

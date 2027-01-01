@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { RateLimiter, type RateLimiterOptions } from "../src/rate-limiter";
 import type { WorkResult } from "../src/work-budget";
+import { waitForRateLimitWindow } from "./rate-limit-window";
 
 const T0 = 1_750_000_000_000;
 
@@ -103,6 +104,7 @@ describe("RateLimiter", () => {
     });
 
     it("should limit each key by the cost of its requests, with the real binding", async () => {
+        await waitForRateLimitWindow();
         let now = T0;
         const limiter = makeLimiter({
             maxUnitsPerSecond: 50,

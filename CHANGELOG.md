@@ -3,6 +3,9 @@
 ## Unreleased
 
 -   Added the optional `rateLimit` option to `WorkBudget`. The Durable Object then also counts its units with a rate limiting binding, so a restart does not give it new units in the same second. It is for Durable Objects that restart often.
+-   Added `durable-utils/do-reducer` with `ShardedReducerDO`, for a high rate of writes where each write is only a part of the result. It spreads the writes over an elastic group of Durable Objects, and brings the result of each key together in one of them, so a read is one call. A key can have one value or many rows, and the root can store the result in your own SQL tables. A root has a fixed number of senders, because merge shards take the rows of a large group. The `durable-utils` root import has it as `DOReducer`.
+-   Fixed `isErrorRetryable()` to return `false` instead of `undefined` for errors without the `retryable` flag. Before, `tryN()` retried such errors when it used `isErrorRetryable` as `isRetryable`.
+-   Fixed `tryN()` to stop when `isRetryable` returns a falsy value other than `false`.
 
 ## 0.4.0 (2026-12-25)
 

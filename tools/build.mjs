@@ -8,6 +8,7 @@ build({
         "src/index.ts",
         "src/sql-migrations.ts",
         "src/do-sharding.ts",
+        "src/do-reducer.ts",
         "src/do-utils.ts",
         "src/platform.ts",
         "src/retries.ts",
